@@ -293,7 +293,7 @@ end
 local function histEntries()
     local out = {}
     for _, m in ipairs(Tl.histList(UI.histQ)) do
-        local now = ns.lookup(m.id)
+        local now = ns.lookup(m.id, "min")                     -- the history is of lowest listings too
         local shown = now or m.last
         out[#out + 1] = { id = m.id, left = m.name, sub = now and "" or "not listed now", right = coin(shown) .. "  " .. change(shown, m.day1p), v = shown,
             pick = function() S.histId = m.id end, detail = function() return {} end }
@@ -408,7 +408,7 @@ function UI:DrawGraph()
             or "Price history is missing. Run the updater, then /reload.")
         return
     end
-    local now, _, nowT, src, from = ns.lookup(s.id)
+    local now, _, nowT, src, from = ns.lookup(s.id, "min")
     local pts = {}
     for i, p in ipairs(s.pts) do pts[i] = p end
     local last = pts[#pts]
@@ -798,7 +798,7 @@ function UI:Refresh()
         local L, H = ns.live(), ns.shared()
         local own = L.full > 0 and ("your scan " .. ns.age(L.full) .. ", ") or ""
         local gld = H.full > 0 and ("a guild scan " .. ns.age(H.full) .. ", ") or ""
-        self.status:SetText("Prices: " .. own .. gld .. ((own ~= "" or gld ~= "") and "else " or "") .. (ns.seed and ("the feed from " .. ns.age(ns.seed.t)) or "no feed") .. ". " .. C .. "% cut taken off.")
+        self.status:SetText("Prices: " .. own .. gld .. ((own ~= "" or gld ~= "") and "else " or "") .. (ns.seed and ("the feed from " .. ns.age(ns.seed.t)) or "no feed") .. (ns.housePriceText and ns.housePriceText() or "") .. ". " .. C .. "% cut taken off.")
     end
     local list = self:Entries()
     self.entries = list

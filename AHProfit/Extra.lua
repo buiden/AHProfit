@@ -215,12 +215,12 @@ function X.deals()
     for _, id in ipairs(pricedIds()) do
         local v = V[id]
         if v and v > 0 then
-            local p, q, t, src, from = ns.lookup(id)
+            local p, q, t, src, from = ns.lookup(id, "min")
             if p and p < v then out[#out + 1] = { kind = "vendor", id = id, name = itemName(id), price = p, vendor = v, gain = v - p, qty = q, t = t, src = src, from = from } end
         end
     end
     for _, u in ipairs(X.usualPrices()) do
-        local now, q, t, src, from = ns.lookup(u.id)
+        local now, q, t, src, from = ns.lookup(u.id, "min")
         if now and now <= u.med * X.DIP then
             out[#out + 1] = { kind = "dip", id = u.id, name = u.name or itemName(u.id), price = now, usual = u.med, days = u.days, own = u.own,
                 below = 1 - now / u.med, qty = q, t = t, src = src, from = from }
@@ -568,7 +568,7 @@ function X.auctions(C)
     for _, a in ipairs(o.list) do
         if type(a) == "table" and type(a[1]) == "number" and type(a[2]) == "number" and type(a[3]) == "number" then
             local name = itemName(a[1])
-            local low, _, lt, src, from = ns.lookup(a[1])
+            local low, _, lt, src, from = ns.lookup(a[1], "min")
             local r = { id = a[1], name = name, q = a[2], each = a[3], net = afterCut(a[3], C) * a[2], sold = a[4] == 1, low = low, lowT = lt, src = src, from = from }
             r.under = (not r.sold) and low ~= nil and a[3] > 0 and low < a[3]
             r.soldN, r.expiredN = X.sellThrough(name)

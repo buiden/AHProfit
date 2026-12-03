@@ -619,6 +619,78 @@ do
     issecretvalue = nil
 end
 
+-- ---- AH Profit's own market value (History.lua's 4th part), the house price without TSM
+do
+    local function boot(saved) AHProfitDB = saved; ns = {}; load("Data.lua"); load("Core.lua"); fire("ADDON_LOADED", "AHProfit"); AHProfitDB.autoscan = false; timers = {}; return AHProfitDB end
+    local fid, fp, fq, ft = ns.seed.flat[1], ns.seed.flat[2], ns.seed.flat[3], ns.seed.t
+    local function hist(t, fac, flat) return { t, { 1, 1 }, {}, { t, fac, flat } } end
+    TSM_API = nil
+    S.time = ft + 600
+    boot({})
+    ok("market: without one, the feed as before", select(4, ns.lookup(fid)) == "feed")
+    ns.hist = hist(ft, 1, { fid, fp, fp + 70, 999999, 0, 1234 })
+    local p, q, t, src = ns.lookup(fid)
+    ok("market: without TSM it comes first by default", p == fp + 70 and src == "market" and t == ft, tostring(src) .. " " .. tostring(p))
+    ok("market: the same snapshot as the feed lends its listed count", q == fq, tostring(q))
+    ok("market: labelled as a market value", ns.srcLabel(src, t):find("^market value, ") ~= nil, ns.srcLabel(src, t))
+    p, q, t, src = ns.lookup(999999)
+    ok("market: an item not listed now still has one", p == 1234 and src == "market" and q == nil, tostring(src))
+    ns.hist = hist(ft + 3600, 1, { fid, fp, fp + 70 })
+    ok("market: a different snapshot gives no listed count", select(2, ns.lookup(fid)) == nil and select(4, ns.lookup(fid)) == "market")
+    ok("market: deals and undercut checks still get the lowest listing", select(4, ns.lookup(fid, "min")) == "feed" and (ns.lookup(fid, "min")) == fp)
+    ok("market: ...and nothing when only a market value is known", ns.lookup(999999, "min") == nil)
+    -- your own scan: only one from the last 30 minutes beats it
+    local L = AHProfitDB.live and select(2, next(AHProfitDB.live)) or ns.live()
+    L.p[fid], L.q[fid], L.t[fid] = 300, 4, S.time - 600
+    p, q, _, src = ns.lookup(fid)
+    ok("market: your scan from 10 minutes ago beats it", p == 300 and src == "scan")
+    L.t[fid] = S.time - 3600
+    ok("market: your scan from an hour ago gives way to it", select(4, ns.lookup(fid)) == "market")
+    L.p[fid], L.q[fid], L.t[fid] = nil, nil, nil
+    -- the setting, without TSM
+    ns.hist = hist(ft, 1, { fid, fp, fp + 70, 999999, 0, 1234 })
+    chat = {}
+    SlashCmdList.AHPROFIT("tsm min")
+    ok("market: /ahp tsm min without TSM: the lowest listing first", select(4, ns.lookup(fid)) == "feed" and AHProfitDB.tsmSource == "min", tostring(select(4, ns.lookup(fid))))
+    ok("market: ...says so", chat[#chat]:find("not loaded", 1, true) and chat[#chat]:find("lowest listing", 1, true), chat[#chat])
+    ok("market: ...and fills in when nothing else knows the item", (ns.lookup(999999)) == 1234 and select(4, ns.lookup(999999)) == "market")
+    SlashCmdList.AHPROFIT("tsm market")
+    ok("market: /ahp tsm market brings it back", select(4, ns.lookup(fid)) == "market", chat[#chat])
+    SlashCmdList.AHPROFIT("tsm off")
+    ok("market: /ahp tsm off turns it off", select(4, ns.lookup(fid)) == "feed" and ns.lookup(999999) == nil)
+    boot(AHProfitDB); ns.hist = hist(ft, 1, { fid, fp, fp + 70 })
+    ok("market: ...and stays off after a reload", select(4, ns.lookup(fid)) == "feed")
+    SlashCmdList.AHPROFIT("tsm on")
+    ok("market: /ahp tsm on brings it back", select(4, ns.lookup(fid)) == "market")
+    chat = {}; SlashCmdList.AHPROFIT("")
+    local said = table.concat(chat, " | ")
+    ok("market: the status says what comes first", said:find("House price: AH Profit's 14-day market value", 1, true) ~= nil, said)
+    -- the other faction's numbers, or a broken part, are never used
+    ns.hist = hist(ft, 2, { fid, fp, fp + 70 })
+    ok("market: the other faction's is ignored", select(4, ns.lookup(fid)) == "feed")
+    for _, bad in ipairs({ { ft, 1, "x" }, { "x", 1, { fid, fp, fp + 70 } }, "x", { ft, 1, { fid, fp, 0 } }, { ft, 1, { fid, fp } } }) do
+        ns.hist = { ft, { 1, 1 }, {}, bad }
+        local okc, r = pcall(function() return select(4, ns.lookup(fid)) end)
+        ok("market: a broken part is ignored", okc and r == "feed", tostring(r))
+    end
+    -- with TSM loaded: TSM first, the minimum buyout by default; ours only fills in where TSM has nothing
+    ns.hist = hist(ft, 1, { fid, fp, fp + 70, 999999, 0, 1234 })
+    local tv = { ["DBMinBuyout i:" .. fid] = fp + 11, ["DBMarket i:" .. fid] = fp + 50 }
+    TSM_API = { GetCustomPriceValue = function(src, s) return tv[src .. " " .. s] end }
+    boot({}); ns.hist = hist(ft, 1, { fid, fp, fp + 70, 999999, 0, 1234 })
+    p, _, _, src = ns.lookup(fid)
+    ok("market: with TSM, its minimum buyout by default", p == fp + 11 and src == "tsm", tostring(src))
+    ok("market: ...ours fills in where TSM has nothing", (ns.lookup(999999)) == 1234)
+    SlashCmdList.AHPROFIT("tsm market"); S.time = S.time + 61
+    ok("market: TSM market chosen gives TSM's market value", (ns.lookup(fid)) == fp + 50)
+    p, _, _, src = ns.lookup(fid, "min")
+    ok("market: ...while deals still get TSM's minimum buyout", p == fp + 11 and src == "tsm", tostring(p))
+    tv["DBMinBuyout i:" .. fid] = nil; S.time = S.time + 61
+    p, _, _, src = ns.lookup(fid, "min")
+    ok("market: ...or the feed's lowest when TSM has no minimum buyout", p == fp and src == "feed", tostring(src))
+    TSM_API = nil
+end
+
 -- ---- saved history checked at load
 do
     local function boot(saved)

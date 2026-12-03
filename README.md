@@ -36,6 +36,16 @@ has no value for an item, the order above applies unchanged. It is read through 
   off and on. The setting is saved.
 - TSM's API gives no listed count, so none is shown for a TSM price.
 
+### Market value without TSM
+
+Without TSM, the price feed (through the updater) brings AH Profit's own **14-day market value**, worked out on the server
+the way TSM's AuctionDB does it: per hourly snapshot, the cheapest 15-30% of what is listed, outliers dropped, averaged;
+then a weighted average over 14 days with recent days counting most. It is the **default** price without TSM and takes
+TSM's place in the order (only your own scan from the last 30 minutes beats it); the tooltip says `market value`.
+`/ahp tsm min` uses the lowest listing instead, `/ahp tsm market` goes back, `/ahp tsm off|on` toggles it. Deals, the
+undercut check on your auctions and the price-history graph always use the lowest listing (with TSM: its minimum buyout),
+since they compare against what you can buy or sell right now.
+
 With [Auctionator](https://www.curseforge.com/wow/addons/auctionator) installed, a price it saw today is used when
 neither you nor the guild has scanned the item, or the newest such scan is more than 24 hours old (before the bundled
 feed). Auctionator is not asked for an item missing from a complete scan of yours or the guild's made since
