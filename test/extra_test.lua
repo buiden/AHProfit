@@ -86,10 +86,10 @@ local function run(sec)
     end
     W.time = stop
 end
-local function client(name, guild)
-    local c = { name = name, frames = {}, prefix = {}, ns = {}, guild = guild ~= false, bag = {}, tabs = {}, shop = {}, recipes = {}, prof = "Blacksmithing", ui = {} }
+local function client(name, guild, saved, bags)
+    local c = { name = name, frames = {}, prefix = {}, ns = {}, guild = guild ~= false, bag = bags or {}, tabs = {}, shop = {}, recipes = {}, prof = "Blacksmithing", ui = {} }
     clients[#clients + 1] = c
-    cur = c; AHProfitDB = nil
+    cur = c; AHProfitDB = saved
     for _, f in ipairs({ "FarmData.lua", "Core.lua", "Sync.lua", "Tools.lua", "Extra.lua" }) do assert(loadfile("AHProfit/" .. f))("AHProfit", c.ns) end
     c.ns.ui = { OnExtra = function(_, kind) c.ui[kind] = (c.ui[kind] or 0) + 1 end, OnTools = function() end }
     fire(c, "ADDON_LOADED", "AHProfit"); c.db = AHProfitDB; c.slash = SlashCmdList.AHPROFIT
@@ -367,6 +367,75 @@ do
     ok("tooltip flags a price below vendor", #tip == 1 and tip[1]:find("Below vendor price", 1, true) and tip[1]:find("=> +3c", 1, true), tip[1])
     tip = {}; as(a).tipLine(tt, 5555, nil)
     ok("tooltip stays quiet for an unknown item", #tip == 0)
+end
+
+-- ---- alts: one account-wide save, separate learned recipes and stock for each character
+do
+    local function craft(name, out, ...)
+        local mats, slots = { ... }, {}
+        for i = 1, #mats, 2 do slots[#slots + 1] = { reagentType = 1, quantityRequired = mats[i + 1], reagents = { { itemID = mats[i] } } } end
+        return { name = name, sc = { outputItemID = out, quantityMin = 1, quantityMax = 1, reagentSlotSchematics = slots } }
+    end
+    Enum.BagIndex = { ReagentBag = 5 }
+    local alt = client("Ada", false, nil, { [0] = { { 2840, 1 }, { 2880, 1, true } }, [4] = { { 2840, 1 } }, [5] = { { 2840, 1 } }, [6] = { { 2840, 2, true } } })
+    local D, ak = alt.db, "Ada-Realm"
+    local first = D.bags[ak]
+    ok("login saves carried and reagent bags, not the bank", first.t == GetServerTime() and #first.items == 2 and first.items[1][1] == 2840 and first.items[1][2] == 3 and #first.items[1] == 2)
+    alt.recipes = { [20] = craft("Flux Blade", 200, 2840, 4, 2840, 4, 2880, 1) }; as(alt).readRecipes()
+    alt.prof, alt.recipes = "Alchemy", { [21] = craft("Brew", 201, 2840, 2) }; as(alt).readRecipes()
+    alt.tabs = { 6 }; fire(alt, "BANKFRAME_OPENED"); run(1); fire(alt, "BANKFRAME_CLOSED")
+    alt.bag[5][1][2] = 2; fire(alt, "BAG_UPDATE_DELAYED"); run(1)
+    alt.bag[5][1][2] = 3; fire(alt, "BAG_UPDATE_DELAYED"); fire(alt, "BAG_UPDATE_DELAYED")
+    ok("bag change bursts do not take immediate snapshots", D.bags[ak] == first)
+    run(3)
+    ok("settled snapshot includes the last bag change", D.bags[ak].items[1][2] == 5 and D.bags[ak].t > first.t)
+    alt.bag[5][1][2] = 2; fire(alt, "BAG_UPDATE_DELAYED"); fire(alt, "PLAYER_LOGOUT")
+    local saved = D.bags[ak]
+    ok("logout flushes the pending bag change", saved.items[1][2] == 4 and saved.t == GetServerTime())
+    Enum.BagIndex = nil
+    local main = client("Zora", false, D, { [0] = { { 2840, 9 } }, [5] = { { 2840, 100 } } })
+    local Xm, mk = as(main), "Zora-Realm"
+    local chars = Xm.chars()
+    ok("login keeps the alt's bags and does not mistake an older bank bag for a reagent bag", D.bags[ak] == saved and D.bags[mk].items[1][2] == 9)
+    ok("current character comes first even without recipes", #chars == 2 and chars[1].key == mk and chars[1].name == "Zora" and chars[1].me and chars[1].recipes == 0 and #chars[1].profs == 0 and chars[1].bankT == nil)
+    ok("alt professions are sorted and snapshot times are per key", chars[2].key == ak and chars[2].me == false and chars[2].recipes == 2 and table.concat(chars[2].profs, ",") == "Alchemy,Blacksmithing" and chars[2].bagsT == saved.t and chars[2].bankT == D.bank[ak].t)
+    main.prof, main.recipes = "Tailoring", { [42] = craft("Linen Wrap", 201, 2840, 10) }; Xm.readRecipes()
+    price(main, 2840, 50, 100); price(main, 200, 1000, 2)
+    main.bag[0][1][2] = 1                                       -- saved was nine, live is one
+    local r = Xm.recipes(5)[1]
+    ok("current recipes use live bags, not their last snapshot", r.rid == 42 and #Xm.recipes(5, mk) == 1 and r.prof == "Tailoring" and r.mats[1].have == 1 and r.missing == 450 and r.stockT == nil)
+    local rows = Xm.recipes(5, ak)
+    ok("only the selected character's learned recipes are returned", #rows == 2 and rows[1].rid == 21 and rows[2].rid == 20 and Xm.recipe(42, 5, ak) == nil and Xm.recipe(20, 5) == nil)
+    r = Xm.recipe(20, 5, ak)
+    ok("the same stock is not used twice within a craft", r.mats[1].have == 4 and r.mats[2].have == 2 and r.mats[3].have == 1 and r.stockT == D.bank[ak].t)
+    ok("a covered unpriced mat needs no purchase; the shortage is priced", r.profit == nil and r.cost == 400 and r.missing == 100 and r.profitHave == 850 and r.own == 950 - 47 * 8 - 25)
+    ok("each listed recipe starts with all the stock; sort stays buy-everything", rows[1].profit == -60 and rows[1].missing == 0 and rows[1].profitHave == 40 and rows[2].profitHave == r.profitHave)
+    table.remove(saved.items, 2)
+    r = Xm.recipe(20, 5, ak)
+    ok("an uncovered unpriced mat leaves missing and profitHave unknown", r.mats[3].have == 0 and r.missing == nil and r.profitHave == nil)
+    D.bank[mk] = { t = GetServerTime() - 10, items = { { 2840, 2, 2 } } }
+    r = Xm.recipe(42, 5, mk)
+    ok("live bags combine with the player's saved bank, including bound reagents", r.mats[1].have == 3 and r.missing == 350 and r.stockT == D.bank[mk].t)
+    D.rec[mk][42].out = 999
+    r = Xm.recipe(42, 5)
+    ok("a known shortage but unknown output gives no profitHave", r.how == nil and r.missing == 350 and r.profitHave == nil)
+    D.bank[ak].t = saved.t + 30
+    ok("alt stock age uses the older snapshot even when the bags are older", Xm.recipe(21, 5, ak).stockT == saved.t)
+    D.rec["Bea-Other-Realm"] = { [42] = D.rec[mk][42] }; D.bags["StockOnly-Realm"] = saved
+    chars = Xm.chars()
+    ok("alts sort by key, display only the name and exclude stock-only characters", #chars == 3 and chars[1].key == mk and chars[2].key == ak and chars[3].key == "Bea-Other-Realm" and chars[3].name == "Bea" and chars[3].bagsT == nil)
+    ok("unknown character never falls back to the current recipes", #Xm.recipes(5, "Gone-Realm") == 0 and Xm.recipe(42, 5, "Gone-Realm") == nil)
+    local old, hidden = issecretvalue, {}
+    issecretvalue = function(v) return v == hidden or v == 888888 or v == "Hidden-Realm" end
+    D.rec[ak][22], D.rec[ak][23], D.rec[ak][24] = false, hidden, { n = "Bad", out = 200, lo = 1, hi = 1, prof = "Alchemy", mats = { 2840, 888888 } }
+    D.rec["Hidden-Realm"], D.rec[1] = D.rec[ak], D.rec[ak]
+    saved.items = { hidden, false, { 2840, 888888 }, { 2840, -3 }, { 2840, 1 } }; D.bank[ak].t = 888888
+    D.buy = hidden
+    r = Xm.recipe(21, 5, ak)
+    ok("malformed and secret recipes, character keys and quantities are skipped", #Xm.chars() == 3 and Xm.chars()[2].recipes == 2 and #Xm.recipes(5, ak) == 2 and #Xm.recipes(5, "Hidden-Realm") == 0 and r.mats[1].have == 1 and r.missing == 50 and r.stockT == saved.t)
+    D.rec, D.bags, D.bank = false, hidden, 1
+    ok("unreadable saved maps leave only the current character", #Xm.recipes(5) == 0 and #Xm.chars() == 1 and Xm.chars()[1].bagsT == nil)
+    issecretvalue = old
 end
 
 -- ---- a client that lacks these APIs must not error

@@ -8,6 +8,9 @@ local Tl = ns.tools
 local function secret(v) return issecretvalue ~= nil and issecretvalue(v) end
 local function num(v) return type(v) == "number" and not secret(v) end
 local function str(v) return type(v) == "string" and not secret(v) end
+local function tab(v) return type(v) == "table" and not secret(v) end
+local function whole(v) return num(v) and v > 0 and v % 1 == 0 end
+local function sub(t, k) if tab(t) and tab(t[k]) then return t[k] end end
 local function db() return ns.db() end
 local function after(d, fn) if C_Timer and C_Timer.After then C_Timer.After(d, fn) end end
 local function notify(kind) if ns.ui and ns.ui.OnExtra then ns.ui:OnExtra(kind) end end
@@ -22,6 +25,52 @@ local function itemName(id)
 end
 local function afterCut(p, C) return math.floor(p * (100 - C) / 100) end
 
+-- ----------------------------------------------------------------------------------------------- carried bags --
+-- Without a reagent bag, container 5 can be a bank bag. Only include it when the client identifies it as carried.
+local function reagentBag()
+    local id = Enum and Enum.BagIndex and Enum.BagIndex.ReagentBag
+    if whole(id) and id > 4 then return id end
+    if (num(NUM_TOTAL_EQUIPPED_BAG_SLOTS) and NUM_TOTAL_EQUIPPED_BAG_SLOTS == 5)
+        or (num(NUM_REAGENTBAG_SLOTS) and NUM_REAGENTBAG_SLOTS > 0) then return 5 end
+end
+local function carried()
+    if not Tl then return end
+    local ids = { 0, 1, 2, 3, 4, reagentBag() }
+    local ok, list = pcall(Tl.bags, ids)
+    if ok and tab(list) then return list end
+end
+local lastBags, bagPending
+-- Save just the totals needed for crafting. An unavailable reader must not clear a good snapshot.
+local function saveBags()
+    local D, list = db(), carried()
+    if not (tab(D) and list) then return end
+    local items = {}
+    for _, it in ipairs(list) do items[#items + 1] = { it.id, it.n } end
+    if not tab(D.bags) then D.bags = {} end
+    lastBags = ns.now()
+    D.bags[me()] = { t = lastBags, items = items }
+    return true
+end
+-- Coalesce bag changes into one read per three seconds. Login and logout always take an immediate snapshot.
+local function bagsChanged()
+    if bagPending then return end
+    if not (C_Timer and C_Timer.After) then
+        if (not lastBags or ns.now() - lastBags >= 3) and saveBags() then notify("rec") end
+        return
+    end
+    bagPending = true
+    after(3, function()
+        if not bagPending then return end
+        bagPending = false
+        if saveBags() then notify("rec") end
+    end)
+end
+-- A snapshot is usable only when both the contents and the time they were read are known.
+local function snapshot(store, who)
+    local s = sub(store, who)
+    if s and tab(s.items) and num(s.t) and s.t >= 0 and s.t < math.huge then return s end
+end
+
 -- ------------------------------------------------------------------------------------------------------- bank --
 -- The bank can only be read while it is open. What was in it is saved per character with the time it was seen.
 local bankOpen = false
@@ -29,13 +78,14 @@ local function bankBagIds()
     local ids = {}
     if C_Bank and C_Bank.FetchPurchasedBankTabIDs and Enum and Enum.BankType then
         local ok, t = pcall(C_Bank.FetchPurchasedBankTabIDs, Enum.BankType.Character)
-        if ok and type(t) == "table" then
+        if ok and tab(t) then
             for _, b in ipairs(t) do if num(b) then ids[#ids + 1] = b end end
         end
     end
     if #ids == 0 and num(BANK_CONTAINER) and num(NUM_BAG_SLOTS) and num(NUM_BANKBAGSLOTS) then
         ids[1] = BANK_CONTAINER
-        for b = NUM_BAG_SLOTS + 1, NUM_BAG_SLOTS + NUM_BANKBAGSLOTS do ids[#ids + 1] = b end
+        local last = reagentBag() or NUM_BAG_SLOTS
+        for b = last + 1, last + NUM_BANKBAGSLOTS do ids[#ids + 1] = b end
     end
     return ids
 end
@@ -48,7 +98,7 @@ function X.scanBank()
     if not list then return false end
     local items = {}
     for _, it in ipairs(list) do items[#items + 1] = { it.id, it.n, it.bound } end
-    D.bank = D.bank or {}
+    if not tab(D.bank) then D.bank = {} end
     D.bank[me()] = { t = ns.now(), items = items }
     if ns.tools and ns.tools.noteItems then local ids = {}; for i, it in ipairs(items) do ids[i] = it[1] end; ns.tools.noteItems(ids) end
     return true
@@ -56,12 +106,12 @@ end
 -- Returns the saved bank of this character as a list for the bag advisor, and when it was seen. nil: never seen.
 function X.bank()
     local D = db()
-    local b = D and D.bank and D.bank[me()]
-    if type(b) ~= "table" or type(b.items) ~= "table" or type(b.t) ~= "number" then return nil end
+    local b = snapshot(sub(D, "bank"), me())
+    if not b then return nil end
     local list = {}
     for _, x in ipairs(b.items) do
-        if type(x) == "table" and type(x[1]) == "number" and type(x[2]) == "number" and x[2] > 0 then
-            list[#list + 1] = { id = x[1], n = x[2], bound = type(x[3]) == "number" and x[3] or 0 }
+        if tab(x) and whole(x[1]) and whole(x[2]) then
+            list[#list + 1] = { id = x[1], n = x[2], bound = num(x[3]) and x[3] or 0 }
         end
     end
     return list, b.t
@@ -241,7 +291,7 @@ local function readMerchant()
     local D = db()
     local n = GetMerchantNumItems and GetMerchantNumItems()
     if not D or not num(n) or not GetMerchantItemID then return end
-    D.buy = D.buy or {}
+    if not tab(D.buy) then D.buy = {} end
     for i = 1, n do
         local id = GetMerchantItemID(i)
         local price, stack, ext
@@ -259,43 +309,50 @@ local function readMerchant()
 end
 X.readMerchant = readMerchant
 -- Cheapest known way to get one unit: the lowest auction, or a vendor that showed it to this character.
-local function unitCost(id)
-    local D = db()
-    local p = ns.lookup(id)
-    local b = D and D.buy and D.buy[id]
-    local bp = type(b) == "table" and type(b[1]) == "number" and b[1] or nil
+local function cheapest(id, p)
+    local b = sub(sub(db(), "buy"), id)
+    local bp = b and num(b[1]) and b[1] > 0 and b[1] < math.huge and b[1] or nil
     if bp and (not p or bp <= p) then return bp, "vendor" end
     if p then return p, "ah" end
 end
-X.unitCost = unitCost
+-- An unreadable price entry is unknown, not a free material.
+local function recipePrice(id)
+    local ok, p, q, t, src, from = pcall(ns.lookup, id)
+    if ok and num(p) and p > 0 and p < math.huge and num(t) then
+        return p, num(q) and q or nil, t, str(src) and src or nil, str(from) and from or nil
+    end
+end
+function X.unitCost(id) return cheapest(id, recipePrice(id)) end
 local function field(t, k) local v = t[k]; if secret(v) then return nil end return v end
 -- Reads the open profession window into the saved recipe list of this character. Returns how many it read.
 function X.readRecipes()
     local TS, D = C_TradeSkillUI, db()
     if not (TS and D and TS.GetAllRecipeIDs and TS.GetRecipeInfo and TS.GetRecipeSchematic) then return 0 end
     local ok, ids = pcall(TS.GetAllRecipeIDs)
-    if not ok or type(ids) ~= "table" then return 0 end
+    if not ok or not tab(ids) then return 0 end
     local prof = ""
     if TS.GetBaseProfessionInfo then
         local okP, pi = pcall(TS.GetBaseProfessionInfo)
-        if okP and type(pi) == "table" and str(pi.professionName) then prof = pi.professionName end
+        if okP and tab(pi) and str(pi.professionName) then prof = pi.professionName end
     end
     local BASIC = (Enum and Enum.CraftingReagentType and Enum.CraftingReagentType.Basic) or 1
-    D.rec = D.rec or {}
-    local mine = D.rec[me()]
-    if type(mine) ~= "table" then mine = {}; D.rec[me()] = mine end
+    if not tab(D.rec) then D.rec = {} end
+    local key = me()
+    local mine = sub(D.rec, key)
+    if not mine then mine = {}; D.rec[key] = mine end
     local n, seen = 0, {}
     for _, rid in ipairs(ids) do
         if num(rid) then
             local okI, info = pcall(TS.GetRecipeInfo, rid)
             local okS, sc = pcall(TS.GetRecipeSchematic, rid, false)
-            if okI and okS and type(info) == "table" and type(sc) == "table" and field(info, "learned") == true
-                and num(sc.outputItemID) and sc.outputItemID > 0 and type(sc.reagentSlotSchematics) == "table" then
+            if okI and okS and tab(info) and tab(sc) and field(info, "learned") == true
+                and num(sc.outputItemID) and sc.outputItemID > 0 and tab(sc.reagentSlotSchematics) then
                 local mats, good = {}, true
                 for _, slot in ipairs(sc.reagentSlotSchematics) do
-                    if type(slot) == "table" and field(slot, "reagentType") == BASIC then
-                        local r = type(slot.reagents) == "table" and slot.reagents[1]
-                        if type(r) == "table" and num(r.itemID) and num(slot.quantityRequired) and slot.quantityRequired > 0 then
+                    if not tab(slot) or secret(slot.reagentType) then good = false
+                    elseif slot.reagentType == BASIC then
+                        local r = tab(slot.reagents) and slot.reagents[1]
+                        if tab(r) and num(r.itemID) and num(slot.quantityRequired) and slot.quantityRequired > 0 then
                             mats[#mats + 1] = r.itemID; mats[#mats + 1] = slot.quantityRequired
                         else good = false end
                     end
@@ -310,51 +367,115 @@ function X.readRecipes()
         end
     end
     if n > 0 and prof ~= "" then                                  -- recipes of this profession that are gone (it was dropped)
-        for rid, r in pairs(mine) do if r.prof == prof and not seen[rid] then mine[rid] = nil end end
+        for rid, r in pairs(mine) do if whole(rid) and tab(r) and str(r.prof) and r.prof == prof and not seen[rid] then mine[rid] = nil end end
     end
     if n > 0 then notify("rec") end
     return n
 end
+-- Only complete recipes can be costed. Never treat a broken slot as a free material.
+local function validRecipe(rid, r)
+    if not (whole(rid) and tab(r) and str(r.n) and str(r.prof) and whole(r.out) and whole(r.lo) and whole(r.hi)
+        and r.hi >= r.lo and tab(r.mats)) then return false end
+    local n = #r.mats
+    if n == 0 or n % 2 ~= 0 then return false end
+    for i = 1, n do if not whole(r.mats[i]) then return false end end
+    return true
+end
+-- Characters with readable recipes, and always the player. A bag or bank snapshot alone does not add an alt.
+function X.chars()
+    local D, player, rows = db(), me(), {}
+    local books = sub(D, "rec")
+    local function add(key, recipes)
+        local name = str(key) and key:match("^([^-]+)%-.+$")
+        if not name then return end
+        local profs, seen, n = {}, {}, 0
+        if tab(recipes) then
+            for rid, r in pairs(recipes) do
+                if validRecipe(rid, r) then
+                    n = n + 1
+                    if r.prof ~= "" and not seen[r.prof] then seen[r.prof] = true; profs[#profs + 1] = r.prof end
+                end
+            end
+        end
+        if n == 0 and key ~= player then return end
+        table.sort(profs)
+        local bags, bank = snapshot(sub(D, "bags"), key), snapshot(sub(D, "bank"), key)
+        rows[#rows + 1] = { key = key, name = name, me = key == player, profs = profs, recipes = n, bagsT = bags and bags.t, bankT = bank and bank.t }
+    end
+    add(player, sub(books, player))
+    if books then for key, recipes in pairs(books) do if str(key) and key ~= player then add(key, recipes) end end end
+    table.sort(rows, function(a, b) if a.me ~= b.me then return a.me end return a.key < b.key end)
+    return rows
+end
+-- Resolve the selection before reading stock. An unknown key must never fall back to the player's book.
+local function book(who)
+    if secret(who) then return end
+    local player = me()
+    if who == nil then who = player end
+    if str(who) and who:match("^[^-]+%-.+$") then return sub(sub(db(), "rec"), who), who, who == player end
+end
+-- Read the live bags once for the whole list. The bank, and an alt's bags, are the last snapshots for that key.
+local function stock(who, player)
+    local D, counts, at = db(), {}, nil
+    local function add(s)
+        if not s then return end
+        at = at and math.min(at, s.t) or s.t
+        for slot, it in pairs(s.items) do
+            if whole(slot) and tab(it) and whole(it[1]) and whole(it[2]) then counts[it[1]] = (counts[it[1]] or 0) + it[2] end
+        end
+    end
+    if player then
+        for _, it in ipairs(carried() or {}) do counts[it.id] = it.n end
+    else add(snapshot(sub(D, "bags"), who)) end
+    add(snapshot(sub(D, "bank"), who))
+    return counts, at
+end
 -- One recipe in numbers. value = what the output fetches (auction after the cut, or the vendor when that pays more),
 -- cost = buying every material the cheapest known way, raw = what the materials would fetch if you sold them instead.
 -- profit is nil while any material has no known price; own is nil while the output has no price.
-local function calc(rid, r, C)
+local function calc(rid, r, C, counts, at)
+    local used = {}                                               -- stock is shared across slots, not across recipes
     local makes = (r.lo + r.hi) / 2
-    local price, qty, t, src, from = ns.lookup(r.out)
-    local _, vendor = Tl.info(r.out)
+    local price, qty, t, src, from = recipePrice(r.out)
+    local _, _, vendor = pcall(Tl.info, r.out)
     local net = price and afterCut(price, C) or 0
     local each, how = 0, nil
-    if net > 0 and net >= (type(vendor) == "number" and vendor or 0) then each, how = net, "ah"
-    elseif type(vendor) == "number" and vendor > 0 then each, how = vendor, "vendor" end
+    if net > 0 and net >= (num(vendor) and vendor or 0) then each, how = net, "ah"
+    elseif num(vendor) and vendor > 0 then each, how = vendor, "vendor" end
     local row = { rid = rid, name = r.n, prof = r.prof, out = r.out, makes = makes, lo = r.lo, hi = r.hi, each = each, how = how, value = each * makes,
-        price = price, listed = qty, t = t, src = src, from = from, mats = {}, cost = 0, raw = 0, known = true }
+        price = price, listed = qty, t = t, src = src, from = from, mats = {}, cost = 0, raw = 0, known = true, missing = 0, stockT = at }
     for k = 1, #r.mats, 2 do
         local id, q = r.mats[k], r.mats[k + 1]
-        local c, from = unitCost(id)
-        local mp = ns.lookup(id)
-        local _, mv = Tl.info(id)
-        local rawEach = math.max(mp and afterCut(mp, C) or 0, type(mv) == "number" and mv or 0)
-        row.mats[#row.mats + 1] = { id = id, q = q, name = itemName(id), each = c, from = from }
+        local mp = recipePrice(id)
+        local c, from = cheapest(id, mp)
+        local ok, name, mv = pcall(Tl.info, id)
+        local rawEach = math.max(mp and afterCut(mp, C) or 0, num(mv) and mv or 0)
+        local have = math.min(q, (counts[id] or 0) - (used[id] or 0))
+        used[id] = (used[id] or 0) + have
+        row.mats[#row.mats + 1] = { id = id, q = q, have = have, name = ok and str(name) and name or ("item " .. id), each = c, from = from }
+        if have < q and row.missing then row.missing = c and row.missing + c * (q - have) or nil end
         if c then row.cost = row.cost + c * q else row.known = false end
         row.raw = row.raw + rawEach * q
     end
     if how and row.known then row.profit = row.value - row.cost end
+    if how and row.missing then row.profitHave = row.value - row.missing end
     if how then row.own = row.value - row.raw end
     return row
 end
-function X.recipe(rid, C)
-    local D = db()
-    local r = D and D.rec and D.rec[me()] and D.rec[me()][rid]
-    if type(r) ~= "table" or type(r.mats) ~= "table" then return nil end
-    return calc(rid, r, C)
+-- A single recipe has the same stock and prices as its list row.
+function X.recipe(rid, C, who)
+    local mine, key, player = book(who)
+    local r = whole(rid) and sub(mine, rid)
+    if Tl and validRecipe(rid, r) then return calc(rid, r, C, stock(key, player)) end
 end
--- Every saved recipe of this character, best profit first; recipes without a full price come last.
-function X.recipes(C)
-    local D, rows = db(), {}
-    local mine = D and D.rec and D.rec[me()]
-    if type(mine) ~= "table" or not Tl then return rows end
+-- Every saved recipe of the selected character, best buy-everything profit first; incomplete prices come last.
+function X.recipes(C, who)
+    local rows = {}
+    local mine, key, player = book(who)
+    if not mine or not Tl then return rows end
+    local counts, at = stock(key, player)
     for rid, r in pairs(mine) do
-        if type(r) == "table" and type(r.mats) == "table" then rows[#rows + 1] = calc(rid, r, C) end
+        if validRecipe(rid, r) then rows[#rows + 1] = calc(rid, r, C, counts, at) end
     end
     table.sort(rows, function(a, b)
         if (a.profit ~= nil) ~= (b.profit ~= nil) then return a.profit ~= nil end
@@ -604,10 +725,15 @@ end
 local lastRead = 0
 function X.event(ev, a1, a2, a3)
     if not db() then return end
-    if ev == "BANKFRAME_OPENED" then bankOpen = true; after(0.5, function() if X.scanBank() then notify("bags") end end)
+    if ev == "PLAYER_LOGOUT" then bagPending = false; saveBags()
+    elseif ev == "BANKFRAME_OPENED" then bankOpen = true; after(0.5, function() if X.scanBank() then notify("bags"); notify("rec") end end)
     elseif ev == "BANKFRAME_CLOSED" then bankOpen = false
     elseif ev == "BAG_UPDATE_DELAYED" or ev == "PLAYERBANKSLOTS_CHANGED" then
-        if bankOpen and X.scanBank() then notify("bags") end
+        if ev == "BAG_UPDATE_DELAYED" then bagsChanged() end
+        if bankOpen and X.scanBank() then
+            notify("bags")
+            if ev == "PLAYERBANKSLOTS_CHANGED" then notify("rec") end
+        end
     elseif ev == "MERCHANT_SHOW" or ev == "MERCHANT_UPDATE" then readMerchant()
     elseif ev == "TRADE_SKILL_SHOW" or ev == "TRADE_SKILL_LIST_UPDATE" then
         if ns.now() ~= lastRead then
@@ -630,13 +756,14 @@ function X.event(ev, a1, a2, a3)
         end
     end
 end
-X.events = { "BANKFRAME_OPENED", "BANKFRAME_CLOSED", "BAG_UPDATE_DELAYED", "PLAYERBANKSLOTS_CHANGED", "MERCHANT_SHOW", "MERCHANT_UPDATE",
+X.events = { "PLAYER_LOGOUT", "BANKFRAME_OPENED", "BANKFRAME_CLOSED", "BAG_UPDATE_DELAYED", "PLAYERBANKSLOTS_CHANGED", "MERCHANT_SHOW", "MERCHANT_UPDATE",
     "TRADE_SKILL_SHOW", "TRADE_SKILL_LIST_UPDATE", "OWNED_AUCTIONS_UPDATED", "CHAT_MSG_SYSTEM" }
 local f = CreateFrame("Frame")
 f:Hide()
 f:RegisterEvent("PLAYER_LOGIN")
 f:SetScript("OnEvent", function(_, ev, ...)
     if ev == "PLAYER_LOGIN" then
+        saveBags()
         for _, e in ipairs(X.events) do pcall(f.RegisterEvent, f, e) end   -- an event this client does not have is skipped
         for _, e in ipairs({ "UNIT_SPELLCAST_SENT", "UNIT_SPELLCAST_SUCCEEDED" }) do
             if f.RegisterUnitEvent then pcall(f.RegisterUnitEvent, f, e, "player") else pcall(f.RegisterEvent, f, e) end
@@ -645,7 +772,8 @@ f:SetScript("OnEvent", function(_, ev, ...)
             pcall(EventRegistry.RegisterCallback, EventRegistry, "ProfessionsRecipeListMixin.Event.OnRecipeSelected", function(_, a, b)
                 local info = (type(a) == "table" and a.recipeID and a) or (type(b) == "table" and b.recipeID and b)
                 if info and num(info.recipeID) then
-                    if not X.recipe(info.recipeID, 5) then X.readRecipes() end
+                    local mine = book()
+                    if not validRecipe(info.recipeID, sub(mine, info.recipeID)) then X.readRecipes() end
                     showProf(info.recipeID)
                 end
             end, X)
