@@ -35,12 +35,19 @@ ns.db = function() return DB end
 local function houseKey()
     return (GetRealmName and GetRealmName() or "?") .. "|" .. (UnitFactionGroup and UnitFactionGroup("player") or "?")
 end
-local function live()
+local function stamp(v) return type(v) == "number" and not secret(v) and v >= 0 and v <= 1e10 end
+-- Repair the layer's shape without walking the entire price book for each item lookup.
+local function priceLayer(store)
     local k = houseKey()
-    local L = DB.live[k]
-    if not L then L = { p = {}, q = {}, t = {}, full = 0 }; DB.live[k] = L end
+    local L = store[k]
+    if type(L) ~= "table" or secret(L) then L = {}; store[k] = L end
+    if type(L.p) ~= "table" or secret(L.p) then L.p = {} end
+    if type(L.q) ~= "table" or secret(L.q) then L.q = {} end
+    if type(L.t) ~= "table" or secret(L.t) then L.t = {} end
+    if not stamp(L.full) then L.full = 0 end
     return L
 end
+local function live() return priceLayer(DB.live) end
 ns.live = live
 
 -- Saved-data version (DB.v): 1 added DB.shared (guild prices), 2 added DB.hist (daily history of your own scans),
@@ -54,19 +61,18 @@ local KNOWN_V, MAX_HOUSES, SHARED_KEEP = 3, 8, 43200
 local spare = { p = {}, q = {}, t = {}, full = 0, from = {} }
 local function shared()
     if DB.v ~= KNOWN_V then return spare end
-    local k = houseKey()
-    local H = DB.shared[k]
-    if not H then H = { p = {}, q = {}, t = {}, full = 0, from = {} }; DB.shared[k] = H end
+    local H = priceLayer(DB.shared)
+    if type(H.from) ~= "table" or secret(H.from) then H.from = {} end
     return H
 end
 ns.shared = shared
 ns.sharedOK = function() return DB ~= nil and DB.v == KNOWN_V end
-local function okNum(v, max) return type(v) == "number" and v >= 0 and v <= max and v == math.floor(v) end
+local function okNum(v, max) return type(v) == "number" and not secret(v) and v >= 0 and v <= max and v == math.floor(v) end
 -- Drops received prices older than 12 hours and sender names no stored price uses. Returns the item count.
 local function pruneShared(H)
     local oldest, used, n = now() - SHARED_KEEP, {}, 0
     for id, t in pairs(H.t) do
-        if t < oldest then H.p[id], H.q[id], H.t[id] = nil, nil, nil
+        if not stamp(t) or t < oldest then H.p[id], H.q[id], H.t[id] = nil, nil, nil
         else used[t] = true; n = n + 1 end
     end
     for t in pairs(H.from) do if not used[t] then H.from[t] = nil end end
@@ -256,6 +262,7 @@ local OWN_FRESH, OWN_OVER_TSM, AUC_AFTER = 7200, 1800, 86400
 local function lookup(id, want)
     local L, H = live(), shared()
     local lp, lt = L.p[id], L.t[id]
+    if not stamp(lt) then lp = nil end
     if lp and now() - lt <= OWN_OVER_TSM then return lp, L.q[id], lt, "scan" end
     local on = DB and DB.useTSM ~= false
     local mode = houseMode()
@@ -272,6 +279,7 @@ local function lookup(id, want)
     end
     if lp and now() - lt <= OWN_FRESH then return lp, L.q[id], lt, "scan" end
     local gp, gt = H.p[id], H.t[id]
+    if not stamp(gt) then gp = nil end
     local newest = math.max(lp and lt or 0, gp and gt or 0)
     -- A complete scan (yours or the guild's) since Auctionator's day started is the whole truth: an item not in it
     -- is not listed, and Auctionator's older sighting from the same day does not bring it back.
@@ -746,7 +754,7 @@ f:SetScript("OnEvent", function(_, ev, a1)
         if DB.autoV ~= 3 then DB.autoscan = true; DB.autoV = 3 end   -- on again: the scan now stands still while you sell
         if DB.sync == nil then DB.sync = true end
         if DB.cut ~= 5 and DB.cut ~= 15 then DB.cut = 5 end
-        DB.live = DB.live or {}
+        if type(DB.live) ~= "table" or secret(DB.live) then DB.live = {} end
         loadShared()
         f:RegisterEvent("PLAYER_LOGOUT")
         if ns.tools then

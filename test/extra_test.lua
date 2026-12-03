@@ -37,6 +37,8 @@ function GetMerchantNumItems() return #cur.shop end
 function GetMerchantItemID(i) return cur.shop[i][1] end
 C_MerchantFrame = { GetItemInfo = function(i) local s = cur.shop[i]; return { price = s[2], stackCount = s[3], hasExtendedCost = s[4] == true } end }
 C_TradeSkillUI = {
+    IsTradeSkillLinked = function() return false end, IsTradeSkillGuild = function() return false end,
+    IsTradeSkillGuildMember = function() return false end, IsNPCCrafting = function() return false end, IsTradeSkillReady = function() return true end,
     GetAllRecipeIDs = function() local t = {}; for id in pairs(cur.recipes) do t[#t + 1] = id end; table.sort(t); return t end,
     GetRecipeInfo = function(id) local r = cur.recipes[id]; return { recipeID = id, name = r.name, learned = r.learned ~= false } end,
     GetRecipeSchematic = function(id, recraft) assert(recraft == false); return cur.recipes[id].sc end,
@@ -436,6 +438,112 @@ do
     D.rec, D.bags, D.bank = false, hidden, 1
     ok("unreadable saved maps leave only the current character", #Xm.recipes(5) == 0 and #Xm.chars() == 1 and Xm.chars()[1].bagsT == nil)
     issecretvalue = old
+end
+
+-- ---- house metadata labels the estimate without filtering another character's book
+local function savedRecipe(prof)
+    return { n = "Blade", prof = prof, out = 300, lo = 1, hi = 2, mats = { 2840, 1 } }
+end
+do
+    local faction = UnitFactionGroup
+    UnitFactionGroup = function(unit) assert(unit == "player"); return "Horde" end
+    local h = client("Rook", false); local D = h.db
+    UnitFactionGroup = faction
+    local c = client("Lark", false, D); local Xc = as(c)
+    D.rec = {}; local book = { [8] = savedRecipe("Blacksmithing") }
+    for _, k in ipairs({ "Rook-Realm", "Same-Realm", "Far-Other-Realm", "Old-Realm" }) do D.rec[k] = book end
+    ok("each login saves its own faction", D.house and D.house["Rook-Realm"] == "Horde" and D.house["Lark-Realm"] == "Alliance")
+    D.house = D.house or {}; D.house["Same-Realm"], D.house["Far-Other-Realm"] = "Alliance", "Alliance"
+    local by = {}; for _, r in ipairs(Xc.chars()) do by[r.key] = r end
+    ok("same house needs both realm and faction", by["Lark-Realm"].sameHouse == true and by["Same-Realm"].sameHouse == true and by["Rook-Realm"].faction == "Horde" and by["Rook-Realm"].sameHouse == false and by["Far-Other-Realm"].sameHouse == false)
+    ok("legacy faction stays unknown and its recipe stays selectable", by["Old-Realm"].faction == nil and by["Old-Realm"].sameHouse == nil and #Xc.recipes(5, "Old-Realm") == 1)
+end
+
+-- Only a ready, personal profession can replace an earlier complete read.
+do
+    local c = client("Smith", false); local Xc, TS = as(c), C_TradeSkillUI
+    local r, sc = savedRecipe("Blacksmithing"), a.recipes[12].sc
+    local k = "Smith-Realm"; c.db.rec = {}; c.recipes = { [2] = { sc = sc } }
+    for _, flag in ipairs({ "IsTradeSkillLinked", "IsTradeSkillGuild", "IsTradeSkillGuildMember", "IsNPCCrafting", "IsTradeSkillReady" }) do
+        local old = TS[flag]; TS[flag] = function() return flag ~= "IsTradeSkillReady" end
+        local book = { [1] = r }; c.db.rec[k] = book
+        ok(flag .. " refuses both writes and pruning", Xc.readRecipes() == 0 and book[1] == r and book[2] == nil)
+        TS[flag] = old
+    end
+    local linked = TS.IsTradeSkillLinked
+    TS.IsTradeSkillLinked = function() error("unavailable") end; local book = { [1] = r }; c.db.rec[k] = book
+    local success, n = pcall(Xc.readRecipes)
+    ok("a failing ownership check leaves the book alone", success and n == 0 and book[1] == r and not book[2])
+    TS.IsTradeSkillLinked = nil; book = { [1] = r }; c.db.rec[k] = book
+    success, n = pcall(Xc.readRecipes)
+    ok("a check the client lacks still adds recipes but never prunes", success and n == 1 and book[1] == r and book[2] ~= nil)
+    TS.IsTradeSkillLinked = linked
+    local book = { [1] = r, [3] = r }; c.db.rec[k] = book; c.recipes[3] = { name = "Still learned" }
+    Xc.readRecipes()
+    ok("one nil learned schematic vetoes all pruning", book[3] == r and book[1] == r and book[2] ~= nil)
+    c.recipes[3].sc = sc; Xc.readRecipes()
+    ok("complete read prunes only absent recipes", not book[1] and book[2] and book[3].n == "Still learned")
+    c.recipes[2].learned, c.recipes[3].learned = false, false; Xc.readRecipes()
+    ok("ready list with every recipe unlearned clears this profession", next(book) == nil)
+end
+
+-- Roster reconciliation never derives a drop from the open profession or from an incomplete list.
+do
+    local r, s = savedRecipe("Blacksmithing"), savedRecipe("Alchemy")
+    local mine, alt = { [1] = r, [2] = s }, { [1] = r }
+    local D = { rec = { ["Mixer-Realm"] = mine, ["Other-Realm"] = alt } }
+    GetProfessions = function() return nil, 2, nil, nil, 5 end
+    GetProfessionInfo = function(i) return i == 2 and "Alchemy" or "Cooking" end
+    local c = client("Mixer", false, D)
+    ok("login reads sparse profession indices and prunes only this character", not mine[1] and mine[2] == s and alt[1] == r)
+    mine[1] = r; GetProfessionInfo = function(i) if i == 5 then error("loading") end return "Alchemy" end
+    fire(c, "SKILL_LINES_CHANGED"); ok("an unreadable profession vetoes the whole roster", mine[1] == r)
+    GetProfessions = function() end
+    fire(c, "SKILL_LINES_CHANGED"); ok("an empty unconfirmed roster cannot remove recipes", mine[2] == s and mine[1] == r)
+    GetProfessions, GetProfessionInfo = nil, nil
+    local line = { name = "Alchemy", skillID = 171, rank = 75 }
+    C_SkillInfo = { GetNumSkillLines = function() return 2 end, GetSkillLineInfo = function(i) if i == 1 then return line end end }
+    fire(c, "SKILL_LINES_CHANGED"); ok("a missing skill line vetoes pruning", mine[1] == r)
+    C_SkillInfo.GetSkillLineInfo = function(i) if i == 2 then return { name = "Skills", isHeader = true, isExpanded = false } end return line end
+    fire(c, "SKILL_LINES_CHANGED"); ok("a collapsed skill header may hide a profession", mine[1] == r)
+    C_SkillInfo.GetNumSkillLines = function() return 1 end
+    fire(c, "SKILL_LINES_CHANGED"); ok("skill change reconciles a complete skill-line roster", not mine[1] and mine[2] == s and alt[1] == r)
+    C_SkillInfo = nil
+end
+
+do
+    local c = client("Porter", false, nil, { [0] = { { 2840, 1 }, false } }); local Xc, T = as(c), c.ns.tools
+    local k = "Porter-Realm"; c.db.rec = { [k] = { [1] = savedRecipe("Blacksmithing") } }
+    local snap = c.db.bags[k]; snap.t = GetServerTime() - 600
+    local C = C_Container; local slots, info = C.GetContainerNumSlots, C.GetContainerItemInfo
+    local list, by, complete = T.bags(); ok("a readable empty slot is still a complete read", complete == true and #list == 1 and by[2840].n == 1)
+    C.GetContainerNumSlots = function(b) if b == 4 then error("loading") end return slots(b) end
+    list, by, complete = T.bags(); ok("one failed bag returns partial data and false", complete == false and #list == 1 and by[2840].n == 1)
+    C.GetContainerNumSlots = function() return 0 end
+    list, by, complete = T.bags(); ok("a zero-size backpack at login is not confirmation of empty bags", complete == false)
+    C.GetContainerNumSlots = slots; C.GetContainerItemInfo = function() error("loading") end
+    fire(c, "PLAYER_LOGOUT"); local r = Xc.recipe(1, 5)
+    ok("failed slots preserve the last good bag snapshot", c.db.bags[k] == snap)
+    ok("unreadable live bags use the saved quantities and age", r.stockT == snap.t and r.bagsLive == false and r.mats[1].have == 1)
+    C.GetContainerItemInfo = function() return { itemID = 2840 } end
+    list, by, complete = T.bags(); ok("an occupied slot without a count is not empty", complete == false)
+    C.GetContainerItemInfo = info
+end
+
+-- The core reader is also used directly by the tab, outside the recipe reader's pcall.
+do
+    local c = client("Pricer", false); local ns = c.ns
+    local L, H = ns.live(), ns.shared(); L.full, H.full = nil, "bad"
+    ok("missing live and malformed guild full times mean no full scan", ns.live().full == 0 and ns.shared().full == 0)
+    L.full, H.full = 0, 0; L.p[1], H.p[2], H.t[2] = 100, 200, "bad"
+    local ok1, p1 = pcall(ns.lookup, 1); local ok2, p2 = pcall(ns.lookup, 2)
+    ok("missing live and nonnumeric guild observation times are unknown", ok1 and not p1 and ok2 and not p2)
+    H.p[1], H.t[1] = 150, GetServerTime(); local ok3, p3 = pcall(ns.lookup, 1)
+    ok("bad live observation cannot mask a valid guild price", ok3 and p3 == 150)
+    c.shop = { { 2840, 152, 1 }, { 100, 200, 1 } }; local before = c.ui.rec or 0
+    fire(c, "MERCHANT_SHOW"); ok("two merchant prices refresh recipes once", c.ui.rec == before + 1 and c.db.buy[2840][1] == 152 and c.db.buy[100][1] == 200)
+    c.db.rec = { ["Pricer-Realm"] = { [1] = savedRecipe("Blacksmithing") } }; price(c, 300, 107, 1)
+    ok("profession panel rounds a half-copper loss away from zero", as(c).recipe(1, 5).profit == -0.5 and plain(as(c).profText(1, 5)):find("Profit -1c", 1, true))
 end
 
 -- ---- a client that lacks these APIs must not error
