@@ -160,16 +160,60 @@ local function auctionator(id)
 end
 ns.auctionatorPrice = auctionator
 
--- Returns price per unit (copper), quantity listed, time seen, source ("scan", "guild", "auctionator" or "feed")
--- and, for "guild", the sender's name. Order: your own scan when it is at most 2 hours old (always, whatever the
+-- TradeSkillMaster (optional): its public API, TSM_API.GetCustomPriceValue(source, "i:<id>"), gives this realm's
+-- and faction's AuctionDB prices, which TSM's desktop app downloads from Blizzard's auction feed. Asked: the minimum
+-- buyout (DBMinBuyout, the lowest auction at TSM's last data), or with DB.tsmSource == "market" its market value
+-- (DBMarket, a 14-day weighted average of listings). When the asked one has no value (nothing listed in TSM's last
+-- data), the other one fills in, and the label says which one it is. TSM's API gives neither a listed count nor the
+-- data's time: the count is nil and the time is now. Every call goes through pcall; with DB.useTSM == false, or
+-- without TSM, this returns nothing. Answers are kept for a minute.
+local TSM_KEEP = 60
+local TSM_NAME = { DBMinBuyout = "TSM min buyout", DBMarket = "TSM market" }
+local tsmCache, tsmAt = {}, 0
+local function tsmApi()
+    return type(TSM_API) == "table" and type(TSM_API.GetCustomPriceValue) == "function" and TSM_API or nil
+end
+ns.tsmLoaded = function() return tsmApi() ~= nil end
+local function tsm(id)
+    if not DB or DB.useTSM == false then return end
+    local api = tsmApi()
+    if not api then return end
+    local t = now()
+    if t - tsmAt > TSM_KEEP or t < tsmAt then tsmCache, tsmAt = {}, t end
+    local c = tsmCache[id]
+    if c == nil then
+        c = false
+        local order = DB.tsmSource == "market" and { "DBMarket", "DBMinBuyout" } or { "DBMinBuyout", "DBMarket" }
+        for _, s in ipairs(order) do
+            local ok, p = pcall(api.GetCustomPriceValue, s, "i:" .. id)
+            if ok and not secret(p) and type(p) == "number" and p >= 1 and p <= 1e12 then
+                c = { math.floor(p + 0.5), TSM_NAME[s] }
+                break
+            end
+        end
+        tsmCache[id] = c
+    end
+    if c then return c[1], c[2] end
+end
+ns.tsmPrice = tsm
+
+-- Returns price per unit (copper), quantity listed, time seen, source ("scan", "tsm", "guild", "auctionator" or
+-- "feed") and, for "guild", the sender's name (for "tsm", which TSM price it is).
+-- With TradeSkillMaster loaded and on, its price comes first; only your own scan from the last 30 minutes beats
+-- it (you saw the auction house yourself after TSM's last data, which is at best about an hour old). Without a TSM
+-- price for the item, the order below applies unchanged.
+-- Without TSM: your own scan when it is at most 2 hours old (always, whatever the
 -- feed's age or a guild member's claim), then a guild member's scan newer than yours, then your older scan, then
 -- the bundled feed. A scan older than the feed loses to the feed. When there is no scan of yours or the guild's, or
 -- the newest is more than 24 hours old, a price Auctionator saw today comes before them (its listed count is nil),
 -- unless a complete scan of yours or the guild's since Auctionator's day started did not have the item.
-local OWN_FRESH, AUC_AFTER = 7200, 86400
+local OWN_FRESH, OWN_OVER_TSM, AUC_AFTER = 7200, 1800, 86400
 local function lookup(id)
     local L, H = live(), shared()
     local lp, lt = L.p[id], L.t[id]
+    if lp and now() - lt <= OWN_OVER_TSM then return lp, L.q[id], lt, "scan" end
+    local tp, tname = tsm(id)
+    if tp then return tp, nil, now(), "tsm", tname end
     if lp and now() - lt <= OWN_FRESH then return lp, L.q[id], lt, "scan" end
     local gp, gt = H.p[id], H.t[id]
     local newest = math.max(lp and lt or 0, gp and gt or 0)
@@ -192,6 +236,7 @@ ns.lookup = lookup
 -- How a price's source is shown: "scan 5m ago", "guild (Name, 20m ago)", "Auctionator, today", "feed 1h ago".
 local function srcLabel(src, t, from)
     if src == "auctionator" then return "Auctionator, today" end
+    if src == "tsm" then return type(from) == "string" and from or "TSM" end
     if src == "guild" then return "guild (" .. (type(from) == "string" and from or "a guild member") .. ", " .. age(t) .. ")" end
     return (src == "scan" and "scan " or "feed ") .. age(t)
 end
@@ -730,6 +775,12 @@ SlashCmdList["AHPROFIT"] = function(msg)
         DB.useAuctionator = msg == "auctionator on"
         say("Auctionator prices " .. msg:sub(13) .. "." .. ((DB.useAuctionator and not (type(Auctionator) == "table" and type(Auctionator.API) == "table")) and " Auctionator is not loaded." or ""))
         if ns.ui then ns.ui:Refresh() end
+    elseif msg == "tsm on" or msg == "tsm off" or msg == "tsm min" or msg == "tsm market" then
+        if msg == "tsm min" or msg == "tsm market" then DB.tsmSource = msg:sub(5); DB.useTSM = true
+        else DB.useTSM = msg == "tsm on" end
+        say("TSM prices " .. (DB.useTSM == false and "off." or ("on, " .. (DB.tsmSource == "market" and "market value" or "minimum buyout") .. " first."))
+            .. ((DB.useTSM ~= false and not tsmApi()) and " TradeSkillMaster is not loaded." or ""))
+        if ns.ui then ns.ui:Refresh() end
     elseif msg == "sync on" or msg == "sync off" then DB.sync = msg == "sync on"; say("guild sharing " .. msg:sub(6) .. ".")
     elseif msg == "share" then if ns.sync then ns.sync.broadcast() end
     elseif msg:match("^progress ") and ns.progress and ns.progress.slash(msg:sub(10)) then
@@ -743,6 +794,10 @@ SlashCmdList["AHPROFIT"] = function(msg)
         say("/ahp bags | session | session start | session stop | prices | deals | recipes | auctions")
         if ns.extra then say(ns.extra.nodeCount() .. " gathering nodes seen by you and your guild.") end
         if ns.sync then say(ns.sync.status()) end
+        if tsmApi() then
+            say("TSM: " .. (DB.useTSM == false and "off" or ("on, its " .. (DB.tsmSource == "market" and "market value" or "minimum buyout")
+                .. " comes first; only your own scan from the last 30 minutes beats it")) .. ".")
+        end
         if type(Auctionator) == "table" and type(Auctionator.API) == "table" then
             say("Auctionator: " .. (DB.useAuctionator == false and "off" or "on, its prices seen today fill in when yours are missing or over a day old") .. ".")
         end

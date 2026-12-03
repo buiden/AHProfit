@@ -542,6 +542,83 @@ do
     time, issecretvalue = realTime, nil
 end
 
+-- ---- TradeSkillMaster as the main price source (mocked TSM_API)
+do
+    local function boot(saved) AHProfitDB = saved; ns = {}; load("Data.lua"); load("Core.lua"); fire("ADDON_LOADED", "AHProfit"); AHProfitDB.autoscan = false; timers = {}; return AHProfitDB end
+    issecretvalue = function(v) return S.secret ~= nil and S.secret[v] == true end
+    local T = { v = {}, calls = 0, asked = {} }
+    local function api()
+        TSM_API = { GetCustomPriceValue = function(src, s) T.calls = T.calls + 1; T.asked[#T.asked + 1] = src .. " " .. s
+            if T.boom then error("broken") end return T.v[src .. " " .. s] end }
+    end
+    local function fresh() S.time = S.time + 61 end
+    local fid, fp = ns.seed.flat[1], ns.seed.flat[2]
+    TSM_API = nil
+    boot({})
+    ok("tsm: without it, the feed as before", select(4, ns.lookup(fid)) == "feed")
+    api(); T.v["DBMinBuyout i:" .. fid], T.v["DBMarket i:" .. fid] = fp + 11, fp + 50
+    boot({}); fresh()
+    local p, q, t, src, from = ns.lookup(fid)
+    ok("tsm: its minimum buyout comes before the feed", p == fp + 11 and q == nil and src == "tsm" and from == "TSM min buyout" and t == S.time,
+        tostring(src) .. " " .. tostring(p))
+    ok("tsm: asked with TSM's item string", T.asked[1] == "DBMinBuyout i:" .. fid, T.asked[1])
+    local lines = tip(fid)
+    ok("tsm: the tooltip says the price is TSM's, without a listed count", has(lines, "TSM min buyout") and not has(lines, "listed"), table.concat(lines, " | "))
+    T.calls = 0; ns.lookup(fid); ns.lookup(fid)
+    ok("tsm: answers are kept for a minute", T.calls == 0)
+    fresh(); ns.lookup(fid)
+    ok("tsm: ...and asked again after it", T.calls == 1)
+    -- your own scan: only one from the last 30 minutes beats TSM
+    local L, H = ns.live(), ns.shared()
+    L.p[fid], L.q[fid], L.t[fid] = 300, 4, S.time - 600
+    p, q, _, src = ns.lookup(fid)
+    ok("tsm: your scan from 10 minutes ago beats it", p == 300 and q == 4 and src == "scan")
+    L.t[fid] = S.time - 3600
+    p, _, _, src = ns.lookup(fid)
+    ok("tsm: your scan from an hour ago gives way to TSM", p == fp + 11 and src == "tsm", tostring(src))
+    H.p[fid], H.q[fid], H.t[fid], H.from[S.time - 120] = 280, 2, S.time - 120, "Ahmed"
+    p, _, _, src = ns.lookup(fid)
+    ok("tsm: it beats a guild member's price", p == fp + 11 and src == "tsm", tostring(src))
+    H.p[fid], H.q[fid], H.t[fid] = nil, nil, nil
+    L.p[fid], L.q[fid], L.t[fid] = nil, nil, nil
+    -- nothing listed in TSM's last data: its market value fills in
+    T.v["DBMinBuyout i:" .. fid] = nil; fresh()
+    p, _, _, src, from = ns.lookup(fid)
+    ok("tsm: no minimum buyout, its market value fills in", p == fp + 50 and src == "tsm" and from == "TSM market", tostring(from))
+    T.v["DBMarket i:" .. fid] = nil; fresh()
+    ok("tsm: no TSM value at all, the feed as before", select(4, ns.lookup(fid)) == "feed")
+    T.v["DBMinBuyout i:" .. fid], T.v["DBMarket i:" .. fid] = fp + 11, fp + 50
+    -- /ahp tsm market: market value first
+    SlashCmdList.AHPROFIT("tsm market"); fresh()
+    p, _, _, src, from = ns.lookup(fid)
+    ok("tsm: /ahp tsm market asks its market value first", p == fp + 50 and from == "TSM market" and AHProfitDB.tsmSource == "market")
+    SlashCmdList.AHPROFIT("tsm min"); fresh()
+    ok("tsm: /ahp tsm min goes back to the minimum buyout", (ns.lookup(fid)) == fp + 11)
+    -- broken or odd answers are ignored
+    for _, case in ipairs({ { "an error", function() T.boom = true end }, { "a zero price", function() T.v["DBMinBuyout i:" .. fid] = 0 end },
+        { "a text price", function() T.v["DBMinBuyout i:" .. fid] = "100" end }, { "a secret price", function() T.v["DBMinBuyout i:" .. fid] = 4242; S.secret = { [4242] = true } end } }) do
+        T.boom, S.secret = false, nil
+        T.v["DBMinBuyout i:" .. fid], T.v["DBMarket i:" .. fid] = fp + 11, nil
+        case[2](); fresh()
+        p, _, _, src = ns.lookup(fid)
+        ok("tsm: " .. case[1] .. " is ignored", src == "feed" and p == fp, tostring(src) .. " " .. tostring(p))
+    end
+    T.boom, S.secret = false, nil
+    T.v["DBMinBuyout i:" .. fid], T.v["DBMarket i:" .. fid] = fp + 11, fp + 50
+    -- the setting
+    SlashCmdList.AHPROFIT("tsm off"); fresh()
+    ok("tsm: /ahp tsm off stops it and is saved", select(4, ns.lookup(fid)) == "feed" and AHProfitDB.useTSM == false)
+    boot(AHProfitDB); fresh()
+    ok("tsm: ...and stays off after a reload", select(4, ns.lookup(fid)) == "feed")
+    SlashCmdList.AHPROFIT("tsm on"); fresh()
+    ok("tsm: /ahp tsm on brings it back", select(4, ns.lookup(fid)) == "tsm" and AHProfitDB.useTSM == true)
+    -- a partial API is left alone
+    TSM_API = { ToItemString = function() return "i:1" end }; fresh()
+    ok("tsm: without GetCustomPriceValue nothing is asked", select(4, ns.lookup(fid)) == "feed")
+    TSM_API = nil
+    issecretvalue = nil
+end
+
 -- ---- saved history checked at load
 do
     local function boot(saved)

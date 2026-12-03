@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.7.0
+- TradeSkillMaster prices: with TSM loaded, its AuctionDB minimum buyout for your realm and faction comes first for every item (tooltip, rankings, profit, crafting), and its market value fills in when nothing was listed. Only your own scan from the last 30 minutes beats it; without a TSM value the previous order is unchanged. `/ahp tsm market` asks the market value first, `/ahp tsm min` goes back, `/ahp tsm off|on` toggles it. Read through TSM's public API only, protected calls, answers kept for a minute.
+
 ## 0.6.5
 - Bags-full advisor: never suggest Cozy Sleeping Bag, even without item-spell lookup, or other non-grey items whose Use effect is reported by the client. Prefer `C_Item.GetItemSpell`, falling back to `GetItemSpell` when unavailable; missing or failed lookups leave existing protections unchanged. Recipes and grey items stay eligible; an empty lookup result does not count as a Use effect. Advice only: nothing is deleted, moved or used.
 
