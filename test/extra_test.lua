@@ -114,7 +114,9 @@ do
     a.tabs = { 6, 7 }
     a.bag[6] = { { 2840, 20 }, false, { 100, 7 } }; a.bag[7] = { { 2840, 5 }, { 200, 1, true } }
     ok("bank never seen is nil, not empty", as(a).bank() == nil)
+    local rec = a.ui.rec or 0
     fire(a, "BANKFRAME_OPENED"); run(1)
+    ok("opening the bank refreshes recipes", a.ui.rec == rec + 1)
     local list, at = as(a).bank()
     local by = {}
     for _, it in ipairs(list or {}) do by[it.id] = it end
@@ -122,6 +124,9 @@ do
     ok("window told the bank changed", (a.ui.bags or 0) >= 1)
     a.bag[6][2] = { 2770, 4 }; fire(a, "BAG_UPDATE_DELAYED")
     ok("change while open is read", #as(a).bank() == 4)
+    rec = a.ui.rec or 0
+    fire(a, "PLAYERBANKSLOTS_CHANGED")
+    ok("a bank slot change refreshes recipes", a.ui.rec == rec + 1)
     fire(a, "BANKFRAME_CLOSED"); a.bag[6] = {}; a.bag[7] = {}; fire(a, "BAG_UPDATE_DELAYED")
     ok("closed bank keeps what was last seen", #as(a).bank() == 4)
     local rows = a.ns.tools.advise(as(a).bank(), 5)
@@ -133,6 +138,16 @@ do
     fire(b, "BANKFRAME_OPENED"); run(1)
     local lb = as(b).bank()
     ok("older bank layout is read too", lb and #lb == 1 and lb[1].n == 5, lb and #lb)
+    b.bag[0], b.bag[5], b.bag[7] = { false }, { { 2840, 2 } }, { { 100, 4 } }
+    for flag, value in pairs({ NUM_TOTAL_EQUIPPED_BAG_SLOTS = 5, NUM_REAGENTBAG_SLOTS = 1 }) do
+        _G[flag] = value
+        fire(b, "BAG_UPDATE_DELAYED"); run(3)
+        local items = b.db.bags["Ahmed-Realm"].items
+        ok(flag .. " identifies the carried reagent bag without the enum", #items == 1 and items[1][1] == 2840 and items[1][2] == 2)
+        lb = as(b).bank()
+        ok(flag .. ": legacy bank skips the reagent bag and reads the last bank bag", #lb == 1 and lb[1].id == 100 and lb[1].n == 7)
+        _G[flag] = nil
+    end
     BANK_CONTAINER, NUM_BAG_SLOTS, NUM_BANKBAGSLOTS = nil, nil, nil
 end
 
@@ -386,12 +401,19 @@ do
     alt.recipes = { [20] = craft("Flux Blade", 200, 2840, 4, 2840, 4, 2880, 1) }; as(alt).readRecipes()
     alt.prof, alt.recipes = "Alchemy", { [21] = craft("Brew", 201, 2840, 2) }; as(alt).readRecipes()
     alt.tabs = { 6 }; fire(alt, "BANKFRAME_OPENED"); run(1); fire(alt, "BANKFRAME_CLOSED")
+    local reads, bags, shown = 0, alt.ns.tools.bags, nil
+    alt.ns.tools.bags = function(ids) reads = reads + 1; return bags(ids) end
+    alt.ns.ui.OnExtra = function(_, kind) if kind == "rec" then shown = D.bags[ak] end end
+    for i = 1, 5 do
+        alt.bag[5][1][2] = i; fire(alt, "BAG_UPDATE_DELAYED"); run(0.5)
+    end
+    ok("bag change bursts do not take immediate snapshots", reads == 0 and D.bags[ak] == first and not shown)
+    run(0.5)
+    ok("five bag events cause one read with the last quantity", reads == 1 and D.bags[ak].items[1][2] == 7 and D.bags[ak].t > first.t)
+    ok("recipes see the new bag snapshot when notified", shown == D.bags[ak])
     alt.bag[5][1][2] = 2; fire(alt, "BAG_UPDATE_DELAYED"); run(1)
-    alt.bag[5][1][2] = 3; fire(alt, "BAG_UPDATE_DELAYED"); fire(alt, "BAG_UPDATE_DELAYED")
-    ok("bag change bursts do not take immediate snapshots", D.bags[ak] == first)
-    run(3)
-    ok("settled snapshot includes the last bag change", D.bags[ak].items[1][2] == 5 and D.bags[ak].t > first.t)
-    alt.bag[5][1][2] = 2; fire(alt, "BAG_UPDATE_DELAYED"); fire(alt, "PLAYER_LOGOUT")
+    ok("no leftover timer saves early in the next window", reads == 1)
+    fire(alt, "PLAYER_LOGOUT")
     local saved = D.bags[ak]
     ok("logout flushes the pending bag change", saved.items[1][2] == 4 and saved.t == GetServerTime())
     Enum.BagIndex = nil
@@ -440,6 +462,21 @@ do
     issecretvalue = old
 end
 
+-- Without timers the first eligible event saves synchronously; later events wait for the next window.
+do
+    local c = client("Timerless", false, nil, { [0] = { { 2840, 9 } } })
+    run(3)
+    local timer, k = C_Timer, "Timerless-Realm"; C_Timer = nil
+    for i = 1, 5 do
+        c.bag[0][1][2] = i; fire(c, "BAG_UPDATE_DELAYED")
+        if i < 5 then run(0.5) end
+    end
+    ok("without timers five events save only the first quantity", c.db.bags[k].items[1][2] == 1 and c.ui.rec == 1)
+    run(1); fire(c, "BAG_UPDATE_DELAYED")
+    ok("without timers saving resumes at three seconds", c.db.bags[k].items[1][2] == 5 and c.ui.rec == 2)
+    C_Timer = timer
+end
+
 -- ---- house metadata labels the estimate without filtering another character's book
 local function savedRecipe(prof)
     return { n = "Blade", prof = prof, out = 300, lo = 1, hi = 2, mats = { 2840, 1 } }
@@ -454,9 +491,36 @@ do
     for _, k in ipairs({ "Rook-Realm", "Same-Realm", "Far-Other-Realm", "Old-Realm" }) do D.rec[k] = book end
     ok("each login saves its own faction", D.house and D.house["Rook-Realm"] == "Horde" and D.house["Lark-Realm"] == "Alliance")
     D.house = D.house or {}; D.house["Same-Realm"], D.house["Far-Other-Realm"] = "Alliance", "Alliance"
+    D.rec["Empty-Realm"], D.rec["Broken-Realm"] = {}, { [9] = {} }
     local by = {}; for _, r in ipairs(Xc.chars()) do by[r.key] = r end
+    ok("alts with empty or invalid-only recipe books are not selectable", not by["Empty-Realm"] and not by["Broken-Realm"])
     ok("same house needs both realm and faction", by["Lark-Realm"].sameHouse == true and by["Same-Realm"].sameHouse == true and by["Rook-Realm"].faction == "Horde" and by["Rook-Realm"].sameHouse == false and by["Far-Other-Realm"].sameHouse == false)
     ok("legacy faction stays unknown and its recipe stays selectable", by["Old-Realm"].faction == nil and by["Old-Realm"].sameHouse == nil and #Xc.recipes(5, "Old-Realm") == 1)
+end
+
+-- Saved numeric bounds apply to every pair, not just the first reagent.
+do
+    local c = client("Bounds", false); local Xc, last = as(c), 1e7 - 1
+    local r = savedRecipe("Blacksmithing")
+    r.out, r.lo, r.hi, r.mats = last, 1e6, 1e6, { 2840, 1, last, 1e6 }
+    c.db.rec = { [Xc.me()] = { [last] = r, [1e7] = r } }
+    local rows = Xc.recipes(5)
+    ok("largest allowed ids and quantities are kept; recipe id 1e7 is skipped", #rows == 1 and rows[1].rid == last)
+    local function rejects(t, k, v)
+        local old = t[k]; t[k] = v
+        local row = Xc.recipe(last, 5); t[k] = old
+        return row == nil
+    end
+    ok("output ids stop below 1e7", rejects(r, "out", 1e7))
+    ok("minimum yield must be whole", rejects(r, "lo", 1.5))
+    ok("maximum yield stops at 1e6", rejects(r, "hi", 1e6 + 1))
+    ok("later material ids stop below 1e7", rejects(r.mats, 3, 1e7))
+    ok("later material quantities are whole and at most 1e6", rejects(r.mats, 4, 1.5) and rejects(r.mats, 4, 1e6 + 1))
+    r.mats[99], r.mats[100] = 2840, 1e6 + 1
+    ok("a gap cannot hide a corrupt material pair", Xc.recipe(last, 5) == nil)
+    r.mats[99], r.mats[100] = nil, nil
+    r.lo, r.hi, r.mats[4] = 1e308, 1e308, 1e308
+    ok("overflow-sized yields and costs never reach the recipe list", #Xc.recipes(5) == 0)
 end
 
 -- Only a ready, personal profession can replace an earlier complete read.
@@ -528,6 +592,14 @@ do
     C.GetContainerItemInfo = function() return { itemID = 2840 } end
     list, by, complete = T.bags(); ok("an occupied slot without a count is not empty", complete == false)
     C.GetContainerItemInfo = info
+end
+
+-- A malformed bank entry must not abort the logout item-cache sweep.
+do
+    local c = client("Keeper", false)
+    c.db.bank = { ["Keeper-Realm"] = { items = { { [2] = 3 }, { 2840, 2 } }, t = GetServerTime() } }
+    local success, err = pcall(fire, c, "PLAYER_LOGOUT")
+    ok("logout skips a bank entry with no id and caches the next item", success and c.db.items[2840] and c.db.items[2840][1] == "Copper Bar", err)
 end
 
 -- The core reader is also used directly by the tab, outside the recipe reader's pcall.

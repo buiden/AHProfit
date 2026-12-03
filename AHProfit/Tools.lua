@@ -407,7 +407,7 @@ local function noteMine()
     local D, k = ns.db(), me()
     if not (D and k) then return end
     local ids, seen = {}, {}
-    local function add(id) if not seen[id] then seen[id] = true; ids[#ids + 1] = id end end
+    local function add(id) if okNum(id, 1e7) and id > 0 and not seen[id] then seen[id] = true; ids[#ids + 1] = id end end
     local b = type(D.bank) == "table" and D.bank[k]
     if type(b) == "table" and type(b.items) == "table" then for _, it in ipairs(b.items) do if type(it) == "table" then add(it[1]) end end end
     local o = type(D.auc) == "table" and type(D.auc.own) == "table" and D.auc.own[k]

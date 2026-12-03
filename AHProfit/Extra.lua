@@ -471,12 +471,15 @@ local function pruneProfessions()
     if removed then notify("rec") end
 end
 -- Only complete recipes can be costed. Never treat a broken slot as a free material.
+local function recipeID(id) return whole(id) and id < 1e7 end
+local function recipeQty(q) return whole(q) and q <= 1e6 end
 local function validRecipe(rid, r)
-    if not (whole(rid) and tab(r) and str(r.n) and str(r.prof) and whole(r.out) and whole(r.lo) and whole(r.hi)
+    if not (recipeID(rid) and tab(r) and str(r.n) and str(r.prof) and recipeID(r.out) and recipeQty(r.lo) and recipeQty(r.hi)
         and r.hi >= r.lo and tab(r.mats)) then return false end
-    local n = #r.mats
+    local n = 0
+    for _ in pairs(r.mats) do n = n + 1 end                     -- # can hide pairs after a gap in a corrupt save
     if n == 0 or n % 2 ~= 0 then return false end
-    for i = 1, n do if not whole(r.mats[i]) then return false end end
+    for i = 1, n, 2 do if not (recipeID(r.mats[i]) and recipeQty(r.mats[i + 1])) then return false end end
     return true
 end
 -- Characters with readable recipes, and always the player. A bag or bank snapshot alone does not add an alt.
