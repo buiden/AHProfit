@@ -187,7 +187,7 @@ local function craftEntries(CUT)
 end
 
 -- ---------------------------------------------------------------------------- bags, session and price history --
-local function signed(v) return (v >= 0 and "+" or "") .. coin(v) end
+local function signed(v) return (v >= 0 and "+" or "-") .. coin(math.abs(v)) end
 local function dur(s)
     local h, m = math.floor(s / 3600), math.floor(s / 60) % 60
     return h > 0 and (h .. "h " .. m .. "m") or (m .. "m")
@@ -349,10 +349,9 @@ local function recChars()
     for _, c in ipairs(list) do if c ~= cur and c.name == cur.name then return list, cur, cur.key end end
     return list, cur, cur.name
 end
--- Where the "have" counts come from, as one fine-print sentence: the bags as they are for the character you play,
--- as they were last saved for another one, and the bank as it was when it was last open.
-local function stockText(who, name)
-    local bags = who.me and "bags as they are now" or (who.bagsT and ("bags seen " .. ns.age(who.bagsT)) or ("bags not seen yet, log in on " .. name .. " once"))
+-- Where the "have" counts come from: live bags when readable, otherwise the saved bags, and the last open bank.
+local function stockText(who, name, live)
+    local bags = who.me and live ~= false and "bags as they are now" or (who.bagsT and ("bags seen " .. ns.age(who.bagsT)) or ("bags not seen yet, log in on " .. name .. " once"))
     local bank = who.bankT and ("bank seen " .. ns.age(who.bankT)) or ("bank not seen yet, open the bank once on " .. name)
     return "What " .. name .. " has: " .. bags .. ", " .. bank .. "."
 end
@@ -375,14 +374,19 @@ local function recEntries()
                 elseif r.how == "vendor" then L[#L + 1] = "Sells for " .. coin(r.value) .. " at a vendor" .. grey("  no auction listing pays more")
                 else L[#L + 1] = "What it makes has no auction listing and no vendor value." end
                 L[#L + 1] = "Materials:"
+                local noBuy, noRest
                 for _, m in ipairs(r.mats) do
+                    if not m.each then
+                        noBuy = noBuy or m.name
+                        if (m.have or 0) < m.q then noRest = noRest or m.name end
+                    end
                     L[#L + 1] = "  " .. m.q .. " " .. m.name .. "  " .. (m.each and (coin(m.each * m.q) .. grey(m.from == "vendor" and "  from a vendor" or "  on the AH")) or grey("no price known; open a vendor that sells it once"))
                         .. grey("  have " .. (m.have or 0) .. "/" .. m.q)
                 end
-                if r.profit then L[#L + 1] = "Buying every material (" .. coin(r.cost) .. "): " .. signed(r.profit) end
-                if r.profitHave then L[#L + 1] = "Using what " .. name .. " has, buying the rest (" .. coin(r.missing) .. "): " .. signed(r.profitHave) end
-                L[#L + 1] = grey(stockText(who, name))
-                if r.own then L[#L + 1] = "With your own materials, compared with selling them: " .. signed(r.own) end
+                L[#L + 1] = "Buying every material" .. (r.profit and (" (" .. coin(r.cost) .. "): " .. signed(r.profit)) or grey(": no price for " .. (noBuy or "the result")))
+                L[#L + 1] = "Using what " .. name .. " has, buying the rest" .. (r.profitHave and (" (" .. coin(r.missing) .. "): " .. signed(r.profitHave)) or grey(": no price for " .. (noRest or "the result")))
+                L[#L + 1] = grey(stockText(who, name, r.bagsLive))
+                if r.own and not noBuy then L[#L + 1] = "With your own materials, compared with selling them: " .. signed(r.own) end
                 L[#L + 1] = grey("Asking prices, not completed sales. Listing deposits are not included. Recipes are read from " .. (who.me and "your" or (name .. "'s")) .. " profession window.")
                 return L
             end }
@@ -523,7 +527,8 @@ function UI:EmptyText()
         return "No deals right now: nothing is listed below its vendor price and no material is well under its usual price."
     elseif S.tab == "rec" then
         local who, name = self.recChar, self.recName
-        if who and not who.me then return name .. " has no recipes read yet. Log in on " .. name .. " and open each profession window once." end
+        if not who or who.recipes ~= 0 then return "No recipes to show." end
+        if not who.me then return name .. " has no recipes read yet. Log in on " .. name .. " and open each profession window once." end
         return "No recipes read yet. Open your profession window once and they appear here."
     elseif S.tab == "auc" then return self.aucTot and "You have no auctions." or "Not read yet. Open the auction house and its Auctions tab once." end
     return "No fishing data."
@@ -735,10 +740,10 @@ function UI:Build()
 
     -- list
     local sf = CreateFrame("ScrollFrame", "AHProfitFarmList", f, "UIPanelScrollFrameTemplate")
-    sf:SetPoint("TOPLEFT", 12, -160); sf:SetPoint("TOPRIGHT", -34, -160); sf:SetHeight(170)
+    sf:SetPoint("TOPLEFT", self.head, "BOTTOMLEFT", -4, -4); sf:SetPoint("BOTTOMRIGHT", f, "TOPRIGHT", -34, -330)
     local child = CreateFrame("Frame", nil, sf); child:SetSize(550, 10); sf:SetScrollChild(child)
     self.list, self.rows = child, {}
-    self.empty = label(f, "GameFontHighlight"); self.empty:SetPoint("TOPLEFT", 20, -170); self.empty:SetPoint("TOPRIGHT", -40, -170)
+    self.empty = label(f, "GameFontHighlight"); self.empty:SetPoint("TOPLEFT", sf, "TOPLEFT", 8, -10); self.empty:SetPoint("TOPRIGHT", sf, "TOPRIGHT", -6, -10)
 
     -- detail
     local map = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
@@ -800,6 +805,7 @@ function UI:Row(i)
     r.bg = r:CreateTexture(nil, "BACKGROUND"); r.bg:SetAllPoints(r); r.bg:SetColorTexture(1, 0.82, 0, 0.18); r.bg:Hide()
     r.left = label(r, "GameFontHighlight"); r.left:SetPoint("LEFT", 6, 0)
     r.right = label(r, "GameFontHighlight"); r.right:SetPoint("RIGHT", -6, 0); r.right:SetJustifyH("RIGHT")
+    r.left:SetPoint("RIGHT", r.right, "LEFT", -6, 0); r.left:SetWordWrap(false)
     r:SetScript("OnClick", function()
         local e = UI.entries and UI.entries[r.index]
         if e and e.pick then e.pick() end
@@ -845,14 +851,20 @@ local INTRO = {
     sess = "Measured gold per hour. It counts the coin you really receive and the items that really land in your bags, from the moment you press Start.",
     hist = "Pick a material to see its price day by day since day 1, the first day this addon's price feed recorded it.",
     deals = "Things you can buy cheap right now: auctions listed below what a vendor pays for the item, and materials well under their own usual price. Vendor prices are read from the game.",
-    rec = "What each recipe your characters know earns: what it makes sells for, against buying the materials at their cheapest. The same lines show under your profession window.",
+    rec = "Compare buying every material with using this character's bags and bank first.",
     auc = "Your own auctions as the game lists them: what you get if they sell, whether someone is cheaper, and how often each item sold or expired for you.",
 }
+-- Ignore unreadable scan and feed times before comparing them or asking for an age.
+local function sourceAge(src, key)
+    local t = type(src) == "table" and not secret(src) and src[key]
+    if type(t) == "number" and not secret(t) and t > 0 and t < math.huge then return ns.age(t) end
+end
 function UI:Refresh()
     if not self.frame then return end
     settings()
     local farmTab = FARM_TAB[S.tab] == true
     if farmTab and not F.ready() then
+        self.whoBtn:Hide(); self.whoText:Hide()
         self.status:SetText("Farm data is missing. Run the updater, then /reload.")
         return
     end
@@ -874,10 +886,9 @@ function UI:Refresh()
         local t = Tl.histTime()
         self.status:SetText(t and ("Price history up to " .. date("%a %H:%M", t) .. " (" .. ns.age(t) .. "). One point per day, from the hourly price feed.") or "Price history is missing. Run the updater, then /reload.")
     else
-        local L, H = ns.live(), ns.shared()
-        local own = L.full > 0 and ("your scan " .. ns.age(L.full) .. ", ") or ""
-        local gld = H.full > 0 and ("a guild scan " .. ns.age(H.full) .. ", ") or ""
-        self.status:SetText("Prices: " .. own .. gld .. ((own ~= "" or gld ~= "") and "else " or "") .. (ns.seed and ("the feed from " .. ns.age(ns.seed.t)) or "no feed") .. (ns.housePriceText and ns.housePriceText() or "") .. ". " .. C .. "% cut taken off.")
+        local own, gld, feed = sourceAge(ns.live(), "full"), sourceAge(ns.shared(), "full"), sourceAge(ns.seed, "t")
+        self.status:SetText("Prices: " .. (own and ("your scan " .. own .. ", ") or "") .. (gld and ("a guild scan " .. gld .. ", ") or "") .. ((own or gld) and "else " or "")
+            .. (feed and ("the feed from " .. feed) or (type(ns.seed) == "table" and "the feed (age unknown)" or "no feed")) .. (ns.housePriceText and ns.housePriceText() or "") .. ". " .. C .. "% cut taken off.")
     end
     local list = self:Entries()
     self.entries = list
@@ -919,7 +930,11 @@ function UI:Refresh()
             if e.v > 0 then a = a + 1 end
             if e.vh and e.vh > 0 then b = b + 1 end
         end
-        self.head:SetText(#list > 0 and (#list .. " recipes " .. name .. " knows, " .. a .. " earn something buying all materials, " .. b .. " using what " .. name .. " has.") or "")
+        self.head:SetText(#list > 0 and (name .. ": " .. #list .. (#list == 1 and " recipe" or " recipes") .. ". Profitable: " .. a .. " buying all, " .. b .. " using stock.") or "")
+        if self.recChar and self.recChar.sameHouse == false then
+            local viewer = self.recChars[1]
+            self.intro:SetText(grey("Prices come from " .. (viewer.name == self.recChar.name and viewer.key or viewer.name) .. "'s auction house; " .. name .. " sells on another one."))
+        end
     else
         local t = self.aucTot
         self.head:SetText(t and (t.n + t.soldN) > 0 and (t.n .. " listed, " .. coin(t.asking) .. " if all sell" .. (t.under > 0 and (", " .. t.under .. " undercut") or "") .. (t.soldN > 0 and (", " .. t.soldN .. " sold") or "")
@@ -957,7 +972,8 @@ function UI:Refresh()
         local who, at = self.recChar, 1
         for i, c in ipairs(chars) do if c == who then at = i end end
         self.whoBtn:SetText(self.recName)
-        self.whoText:SetText(grey((#who.profs > 0 and table.concat(who.profs, ", ") or "no recipes read yet") .. "  (" .. at .. " of " .. #chars .. ", click the name for the next)"))
+        local prof = who.recipes == 0 and "no recipes read yet" or (#who.profs > 0 and table.concat(who.profs, ", ") or "profession unknown")
+        self.whoText:SetText(grey(prof .. "  (" .. at .. " of " .. #chars .. ", click the name for the next)"))
     end
 end
 
