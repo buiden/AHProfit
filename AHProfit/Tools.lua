@@ -19,17 +19,21 @@ T.info = info
 
 -- ---------------------------------------------------------------------------------------------------- the bags --
 -- Returns a list of { id, n (total), bound (soulbound part), bag, slot } and the same keyed by item id.
+-- Third return: all requested bags and slots were readable (nil item info is a normal empty slot).
 -- ids: the bag numbers to read; the five carried bags when left out.
 function T.bags(ids)
     local C = C_Container
-    if not (C and C.GetContainerNumSlots and C.GetContainerItemInfo) then return nil end
-    local items, order = {}, {}
+    if not (C and C.GetContainerNumSlots and C.GetContainerItemInfo) then return nil, nil, false end
+    local items, order, complete = {}, {}, true
     for _, bag in ipairs(ids or { 0, 1, 2, 3, 4 }) do
         local ok, n = pcall(C.GetContainerNumSlots, bag)
-        if ok and num(n) then
+        if not ok or not num(n) or n < 0 or n % 1 ~= 0 or (bag == 0 and n == 0) then complete = false
+        else
             for slot = 1, n do
                 local ok2, i = pcall(C.GetContainerItemInfo, bag, slot)
-                if ok2 and type(i) == "table" and num(i.itemID) and num(i.stackCount) and i.stackCount > 0 then
+                if not ok2 or secret(i) then complete = false
+                elseif type(i) == "table" and num(i.itemID) and i.itemID > 0 and i.itemID % 1 == 0
+                    and num(i.stackCount) and i.stackCount > 0 and i.stackCount % 1 == 0 then
                     local it = items[i.itemID]
                     if not it then
                         it = { id = i.itemID, n = 0, bound = 0, bag = bag, slot = slot }
@@ -38,11 +42,11 @@ function T.bags(ids)
                     it.n = it.n + i.stackCount
                     if not secret(i.isBound) and i.isBound == true then it.bound = it.bound + i.stackCount
                     else it.bag, it.slot = bag, slot end           -- remember a slot that can be listed
-                end
+                elseif i ~= nil then complete = false end
             end
         end
     end
-    return order, items
+    return order, items, complete
 end
 
 -- ------------------------------------------------------------------------------------------- listing deposits --
@@ -403,7 +407,7 @@ local function noteMine()
     local D, k = ns.db(), me()
     if not (D and k) then return end
     local ids, seen = {}, {}
-    local function add(id) if not seen[id] then seen[id] = true; ids[#ids + 1] = id end end
+    local function add(id) if okNum(id, 1e7) and id > 0 and not seen[id] then seen[id] = true; ids[#ids + 1] = id end end
     local b = type(D.bank) == "table" and D.bank[k]
     if type(b) == "table" and type(b.items) == "table" then for _, it in ipairs(b.items) do if type(it) == "table" then add(it[1]) end end end
     local o = type(D.auc) == "table" and type(D.auc.own) == "table" and D.auc.own[k]

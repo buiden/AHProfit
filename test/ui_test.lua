@@ -8,7 +8,7 @@ local NOOP = {}
 for m in ([[SetSize SetPoint SetFrameStrata SetMovable EnableMouse SetClampedToScreen RegisterForDrag StartMoving StopMovingOrSizing
     SetBackdrop SetBackdropColor SetBackdropBorderColor SetAllPoints ClearAllPoints SetAutoFocus SetNumeric SetMaxLetters ClearFocus
     LockHighlight UnlockHighlight SetHighlightTexture SetJustifyH SetJustifyV SetTextColor SetSpacing SetAlpha SetColorTexture
-    SetThickness SetStartPoint SetEndPoint RegisterEvent SetScrollChild SetNormalFontObject SetHighlightFontObject]]):gmatch("%S+") do NOOP[m] = true end
+    SetThickness SetStartPoint SetEndPoint RegisterEvent SetScrollChild SetNormalFontObject SetHighlightFontObject RegisterForClicks]]):gmatch("%S+") do NOOP[m] = true end
 local M = {}
 local MT = { __index = function(_, k)
     if M[k] then return M[k] end
@@ -32,6 +32,7 @@ function M:GetText() return self.text or "" end
 function M:SetChecked(v) self.checked = v and true or false end
 function M:GetChecked() return self.checked end
 function M:HasFocus() return false end
+function M:SetWordWrap(v) self.wrap = v end
 function M:SetWidth(w) self.w = w end
 function M:SetHeight(h) self.h = h end
 function M:GetWidth() return self.w end
@@ -308,7 +309,7 @@ end
 do
     AHProfitDB = nil; AHProfitFarmFrame = nil; SlashCmdList = {}; UISpecialFrames = {}
     local pts = {}
-    M.SetPoint = function(self, ...) self.point = { ... } end
+    M.SetPoint = function(self, ...) self.point = { ... }; self.points = self.points or {}; self.points[self.point[1]] = self.point end
     M.SetStartPoint = function(self, _, _, x, y) self.x0, self.y0 = x, y end
     M.SetEndPoint = function(self, _, _, x, y) self.x1, self.y1 = x, y end
     local IT = {                       -- id -> name, vendor, bind, class
@@ -494,6 +495,21 @@ do
         ok("extras loaded with their three tabs", X ~= nil and U.tabs.deals ~= nil and U.tabs.rec ~= nil and U.tabs.auc ~= nil)
         U.tabs.rec.scripts.OnClick[1]()
         ok("recipes tab before the profession window was opened says so", #U.entries == 0 and U:EmptyText():find("Open your profession window", 1, true), U:EmptyText())
+        do  -- bypass Core's normalisation: the status line must check each source before using its time
+            local live, shared = n2.live, n2.shared
+            local l, h = { full = nil }, { full = W.time - 600 }
+            n2.live, n2.shared = function() return l end, function() return h end
+            local ran, err = pcall(U.Refresh, U)
+            ok("recipes: missing live time leaves the guild scan", ran and plain(U.status:GetText()):find("Prices: a guild scan 10m ago, ", 1, true), err)
+            l.full, h.full = W.time - 1800, "bad"
+            ran, err = pcall(U.Refresh, U)
+            ok("recipes: bad guild time leaves your scan", ran and plain(U.status:GetText()):find("Prices: your scan 30m ago, else ", 1, true), err)
+            local ft = n2.seed.t
+            W.secret[l.full], h.full, n2.seed.t = true, math.huge, "bad"
+            ran, err = pcall(U.Refresh, U)
+            ok("recipes: secret and infinite scans and a bad feed time claim no age", ran and plain(U.status:GetText()):find("Prices: the feed (age unknown)", 1, true), err)
+            W.secret[l.full], n2.seed.t, n2.live, n2.shared = nil, ft, live, shared
+        end
         U.tabs.auc.scripts.OnClick[1]()
         ok("auctions tab before the auction house was opened says so", #U.entries == 0 and U:EmptyText():find("Not read yet", 1, true), U:EmptyText())
         AHProfitDB.vend = AHProfitDB.vend or {}
@@ -542,7 +558,7 @@ do
         ok("auctions head totals only what is unsold, after the cut", plain(U.head:GetText()):find("1 listed, 66s 50c if all sell, 1 undercut, 1 sold", 1, true), plain(U.head:GetText()))
         AHProfitDB.rec = { [X.me()] = { [5] = { n = "Test Blade", out = 900003, lo = 1, hi = 1, mats = { 900001, 1 }, prof = "Blacksmithing" } } }
         U.tabs.rec.scripts.OnClick[1]()
-        ok("recipes tab shows profit per craft", #U.entries == 1 and U.entries[1].left == "Test Blade" and plain(U.entries[1].right) == "+3s 50c", U.entries[1] and plain(U.entries[1].right))
+        ok("recipes tab shows profit per craft, and what the ore in the bags makes of it", #U.entries == 1 and U.entries[1].left == "Test Blade" and plain(U.entries[1].right) == "using stock +9s 50c  +3s 50c", U.entries[1] and plain(U.entries[1].right))
         do  -- an unknown listed count (Auctionator) is left out of the recipe detail
             local real = n2.lookup
             n2.lookup = function(id) local p, q, t, s, f = real(id); if id == 900003 and p then return p, nil, W.time, "auctionator" end return p, q, t, s, f end
@@ -551,6 +567,194 @@ do
             ok("recipes: an unknown listed count is left out of the detail", rl:find("Sells for", 1, true) and rl:find("Auctionator, today", 1, true) and not rl:find("listed", 1, true), rl)
             n2.lookup = real
             U.tabs.rec.scripts.OnClick[1]()
+        end
+        do  -- ---- recipes for any of your characters
+            local wb, wt = U.whoBtn, U.whoText
+            local function head() return plain(U.head:GetText()) end
+            local function names() local t = {}; for i, e in ipairs(U.entries) do t[i] = e.left end return table.concat(t, ",") end
+            local function click(btn) wb.scripts.OnClick[1](wb, btn or "LeftButton") end
+            local was2 = Lv.p[900002]
+            UnitName = function() return "Mainchar" end
+            local main, alt = X.me(), "Altchar-TestRealm"
+            local blade = { n = "Test Blade", out = 900003, lo = 1, hi = 1, mats = { 900001, 1 }, prof = "Blacksmithing" }
+            price(900002, 2000, 9)
+            AHProfitDB.rec = { [main] = { [5] = blade } }
+            AHProfitDB.bags, AHProfitDB.bank = nil, nil
+            U.tabs.rec.scripts.OnClick[1]()
+            ok("picker: hidden while only one character has recipes", main == "Mainchar-TestRealm" and not wb:IsShown() and not wt:IsShown() and S2.recWho == nil)
+            ok("recipes head names the character and counts both ways", head() == "Mainchar: 1 recipe. Profitable: 1 buying all, 1 using stock.", head())
+            local dl = plain(table.concat(U.entries[1].detail(), " | "))
+            ok("recipes detail for the character you play uses the bags as they are", dl:find("Buying every material (6s 0c): +3s 50c", 1, true) and dl:find("Using what Mainchar has, buying the rest (0c): +9s 50c", 1, true)
+                and dl:find("have 1/1", 1, true) and dl:find("What Mainchar has: bags as they are now, bank not seen yet, open the bank once on Mainchar.", 1, true)
+                and dl:find("Recipes are read from your profession window.", 1, true), dl)
+
+            ok("recipes intro does not promise the profession panel shows these comparisons", not U.intro:GetText():find("same lines", 1, true))
+            ok("recipes intro leaves room above the picker", #plain(U.intro:GetText()) <= 80, U.intro:GetText())
+            local top = AHProfitFarmList.points.TOPLEFT
+            ok("wrapped headline cannot reach the first row", top[2] == U.head and top[3] == "BOTTOMLEFT" and top[5] < 0)
+            local row = U.rows[1]
+            local edge = row.left.points.RIGHT
+            ok("row label stops before the prices without wrapping", edge and edge[2] == row.right and edge[3] == "LEFT" and edge[4] < 0 and row.left.wrap == false)
+            do
+                local read = C_Container.GetContainerItemInfo
+                AHProfitDB.bags = { [main] = { t = W.time - 3600, items = { { 900001, 1 } } } }
+                AHProfitDB.bank = { [main] = { t = W.time - 7200, items = {} } }
+                C_Container.GetContainerItemInfo = function() error("unavailable") end
+                U:Refresh()
+                dl = plain(U.detail:GetText())
+                ok("recipes: a failed live read dates the saved bags separately from the bank", dl:find("bags seen 60m ago, bank seen 2h ago", 1, true) and not dl:find("as they are now", 1, true), dl)
+                C_Container.GetContainerItemInfo, AHProfitDB.bags, AHProfitDB.bank = read, nil, nil
+            end
+
+            -- a second character: other professions, one ore in its saved bags, no bank yet
+            AHProfitDB.rec[alt] = {
+                [7] = { n = "Alt Tonic", out = 900002, lo = 1, hi = 1, mats = { 900001, 2 }, prof = "Alchemy" },
+                [8] = { n = "Alt Charm", out = 900003, lo = 1, hi = 1, mats = { 900006, 1 }, prof = "Enchanting" } }
+            AHProfitDB.bags = { [alt] = { t = W.time - 7200, items = { { 900001, 1 } } } }
+            U:Refresh()
+            ok("picker: shown with two characters, on the one you play", wb:IsShown() and wt:IsShown() and wb:GetText() == "Mainchar" and S2.recWho == nil and names() == "Test Blade"
+                and plain(wt:GetText()):find("Blacksmithing  (1 of 2, click", 1, true), wb:GetText() .. " / " .. plain(wt:GetText()) .. " / " .. names())
+            blade.prof = ""; U:Refresh()
+            ok("picker: a learned recipe without a profession name is not an empty book", names() == "Test Blade" and plain(wt:GetText()):find("profession unknown", 1, true), wt:GetText())
+            blade.prof = "Blacksmithing"; U:Refresh()
+            GameTooltip = { lines = {} }
+            function GameTooltip:SetOwner(o) self.owner, self.lines = o, {} end
+            function GameTooltip:AddLine(l) assert(type(l) == "string"); self.lines[#self.lines + 1] = l end
+            function GameTooltip:Show() self.shown = true end
+            function GameTooltip:Hide() self.shown, self.owner = false, nil end
+            function GameTooltip:IsOwned(o) return self.owner == o end
+            for _, h in ipairs(wb.scripts.OnEnter) do h(wb) end
+            local tl = GameTooltip.lines
+            ok("picker tooltip lists every character with its professions, the shown one in gold", GameTooltip.shown and #tl == 3 and tl[1]:find("|cffffd100Mainchar|r", 1, true) and plain(tl[1]):find("Blacksmithing, 1 recipes", 1, true)
+                and tl[2]:find("|cffffffffAltchar|r", 1, true) and plain(tl[2]):find("Alchemy, Enchanting, 2 recipes", 1, true) and plain(tl[3]):find("right-click", 1, true), table.concat(tl, " | "))
+
+            click()
+            ok("picker: a click shows the other character's recipes only", S2.recWho == alt and names() == "Alt Tonic,Alt Charm" and wb:GetText() == "Altchar" and U.sel == 1
+                and plain(wt:GetText()):find("Alchemy, Enchanting  (2 of 2, click", 1, true), tostring(S2.recWho) .. " / " .. names() .. " / " .. plain(wt:GetText()))
+            ok("picker tooltip follows the click while the mouse is on it", #GameTooltip.lines == 3 and GameTooltip.lines[2]:find("|cffffd100Altchar|r", 1, true), table.concat(GameTooltip.lines, " | "))
+            for _, h in ipairs(wb.scripts.OnLeave) do h(wb) end
+            ok("picker tooltip hides when the mouse leaves", GameTooltip.shown == false)
+            do
+                local chars = X.chars
+                local same
+                X.chars = function() local cs = chars(); cs[2].sameHouse = same; return cs end
+                same = false; U:Refresh()
+                ok("recipes: another house names both the price source and the seller", plain(U.intro:GetText()) == "Prices come from Mainchar's auction house; Altchar sells on another one.", U.intro:GetText())
+                same = nil; U:Refresh()
+                ok("recipes: an unknown house gets no warning", not U.intro:GetText():find("auction house", 1, true))
+                same = true; U:Refresh()
+                ok("recipes: the same house gets no warning", not U.intro:GetText():find("auction house", 1, true))
+                X.chars = chars
+            end
+            local fd = n2.farmData
+            n2.farmData = nil; U.tabs.mine.scripts.OnClick[1]()
+            ok("picker: missing farm data hides the button and caption", U.status:GetText():find("Farm data is missing", 1, true) and not wb:IsShown() and not wt:IsShown())
+            n2.farmData = fd; U.tabs.bags.scripts.OnClick[1](); U.tabs.rec.scripts.OnClick[1]()
+            ok("picker: switching tabs and back keeps the alt", S2.recWho == alt and wb:GetText() == "Altchar" and names() == "Alt Tonic,Alt Charm")
+            local e1, e2 = U.entries[1], U.entries[2]
+            ok("recipe row: buy-everything profit stays on the right, the stock number sits grey before it", plain(e1.right) == "using stock +13s 0c  +7s 0c" and e1.right:find("|cff999999using stock +13s 0c|r", 1, true) and e1.sub == "Alchemy" and not e1.dim, e1.right)
+            ok("recipe row: no price either way stays a dimmed 'no price'", plain(e2.right) == "no price" and e2.dim == true, e2.right)
+            ok("recipes head for the other character", head() == "Altchar: 2 recipes. Profitable: 1 buying all, 1 using stock.", head())
+            dl = plain(table.concat(e1.detail(), " | "))
+            ok("recipes detail shows both numbers for the other character", dl:find("Buying every material (12s 0c): +7s 0c", 1, true) and dl:find("Using what Altchar has, buying the rest (6s 0c): +13s 0c", 1, true), dl)
+            ok("recipes detail counts each material and says when the stock was seen", dl:find("2 Test Ore", 1, true) and dl:find("have 1/2", 1, true)
+                and dl:find("What Altchar has: bags seen 2h ago, bank not seen yet, open the bank once on Altchar.", 1, true) and dl:find("Recipes are read from Altchar's profession window.", 1, true), dl)
+            dl = plain(table.concat(e2.detail(), " | "))
+            ok("recipes: both unavailable scenarios name the unpriced material", dl:find("have 0/1", 1, true) and dl:find("Buying every material: no price for Quest Thing", 1, true)
+                and dl:find("Using what Altchar has, buying the rest: no price for Quest Thing", 1, true) and not dl:find("With your own materials", 1, true), dl)
+            do  -- everything can be bought, but the result has no sale price
+                local recipe = AHProfitDB.rec[alt][7]
+                recipe.out = 900004; U:Refresh()
+                for _, e in ipairs(U.entries) do if e.left == "Alt Tonic" then dl = plain(table.concat(e.detail(), " | ")) end end
+                ok("recipes: no sale price still leaves both comparisons", dl:find("Buying every material: no price for the result", 1, true)
+                    and dl:find("Using what Altchar has, buying the rest: no price for the result", 1, true), dl)
+                recipe.out = 900002
+            end
+            do  -- a 1-2 yield at 107c less the cut, with one of two 152c ore in stock
+                local recipe = AHProfitDB.rec[alt][7]
+                recipe.out, recipe.hi = 900003, 2; price(900003, 107, 1); price(900001, 152, 50); U:Refresh()
+                ok("recipes: negative half-copper margins round by magnitude", plain(U.entries[1].right) == "using stock -1c  -1s 53c", plain(U.entries[1].right))
+                recipe.out, recipe.hi = 900002, 1; price(900003, 1000, 1); price(900001, 600, 50); U:Refresh()
+            end
+
+            local saved = AHProfitDB.bags
+            AHProfitDB.bags = nil
+            U:Refresh()
+            ok("recipe row: nothing in stock leaves the one number", plain(U.entries[1].right) == "+7s 0c" and U.entries[1].vh == 700, plain(U.entries[1].right))
+            AHProfitDB.bags = saved
+
+            -- the bank was opened on that character three days ago: it covers the rest
+            AHProfitDB.bank = { [alt] = { t = W.time - 3 * 86400, items = { { 900001, 5, 0 }, { 900006, 1, 0 } } } }
+            U:OnExtra("rec")
+            e1, e2 = U.entries[1], U.entries[2]
+            ok("a saved bank counts for its own character", plain(e1.right) == "using stock +19s 0c  +7s 0c" and plain(e2.right) == "using stock +9s 50c  no price" and not e2.dim, plain(e1.right) .. " / " .. plain(e2.right))
+            ok("recipes head counts what the stock makes worth crafting", head() == "Altchar: 2 recipes. Profitable: 1 buying all, 2 using stock.", head())
+            dl = plain(table.concat(e2.detail(), " | "))
+            ok("recipes detail: a covered material needs no price", dl:find("have 1/1", 1, true) and dl:find("Using what Altchar has, buying the rest (0c): +9s 50c", 1, true) and dl:find("Buying every material: no price for Quest Thing", 1, true)
+                and not dl:find("With your own materials", 1, true) and dl:find("What Altchar has: bags seen 2h ago, bank seen 3d ago.", 1, true), dl)
+            AHProfitDB.bags = nil
+            U:Refresh()
+            dl = plain(table.concat(U.entries[1].detail(), " | "))
+            ok("recipes detail says when the other character's bags were never saved", dl:find("What Altchar has: bags not seen yet, log in on Altchar once, bank seen 3d ago.", 1, true), dl)
+
+            click("RightButton")
+            ok("picker: a right-click steps back, and the other character's stock stays its own", S2.recWho == main and names() == "Test Blade" and wb:GetText() == "Mainchar" and plain(U.entries[1].right) == "using stock +9s 50c  +3s 50c", names() .. " " .. plain(U.entries[1].right))
+            click(); click()
+            ok("picker: clicking past the last character starts over", S2.recWho == main and names() == "Test Blade")
+
+            -- two of your characters with one name: the realm tells them apart
+            AHProfitDB.rec["Altchar-Other"] = { [9] = blade }
+            click("RightButton")
+            ok("picker: right-click on the first of three reaches its predecessor", S2.recWho == alt and names() == "Alt Tonic,Alt Charm", tostring(S2.recWho))
+            ok("picker: characters sharing a name show their realm", S2.recWho == alt and wb:GetText() == "Altchar-TestRealm" and plain(wt:GetText()):find("(3 of 3, click", 1, true)
+                and head():find("Altchar-TestRealm: 2 recipes", 1, true) and plain(U:CharLines()[2]):find("Altchar-Other", 1, true) and plain(U:CharLines()[1]):find("^Mainchar  "), wb:GetText() .. " / " .. head())
+            ok("recipes: the headline fits the duplicate name without repeating it", #head() <= 85, head())
+            AHProfitDB.rec["Altchar-Other"] = nil
+            U:Refresh()
+            ok("picker: the choice survives another character going away", S2.recWho == alt and wb:GetText() == "Altchar" and names() == "Alt Tonic,Alt Charm")
+
+            -- A fresh UI reads the same saved settings and books, not the last session's selection.
+            local fresh = setmetatable({}, { __index = n2 })
+            load(fresh, { "UI.lua" })
+            local first = fresh.ui:Entries()
+            ok("picker: a fresh UI with a saved alt starts on the player", S2.recWho == nil and fresh.ui.recChar.key == main and #first == 1 and first[1].left == "Test Blade")
+            click()
+
+            -- a character listed without readable recipes
+            local realRecipes = X.recipes
+            X.recipes = function() return {} end
+            U:Refresh()
+            ok("unavailable rows do not say a recorded book is empty", #U.entries == 0 and U.empty:GetText() == "No recipes to show." and U.head:GetText() == "" and wb:IsShown(), U.empty:GetText())
+            local chars = X.chars
+            X.chars = function() local cs = chars(); cs[2].recipes, cs[2].profs = 0, {}; return cs end
+            U:Refresh()
+            ok("another character without recipes says where to read them", U.empty:GetText() == "Altchar has no recipes read yet. Log in on Altchar and open each profession window once.", U.empty:GetText())
+            X.chars = chars
+            X.recipes = realRecipes
+
+            -- the chosen character disappears (its recipes were dropped): back to the one you play
+            AHProfitDB.rec[alt] = nil
+            U:Refresh()
+            ok("picker: a vanished choice resets to the character you play", S2.recWho == nil and names() == "Test Blade" and not wb:IsShown() and not wt:IsShown() and head():find("Mainchar: 1 recipe", 1, true), tostring(S2.recWho) .. " / " .. names())
+            S2.recWho = "Nobody-Nowhere"
+            U:Refresh()
+            ok("picker: a choice that was never seen resets the same way", S2.recWho == nil and names() == "Test Blade")
+            AHProfitDB.rec = { [alt] = { [7] = blade } }
+            U:Refresh()
+            ok("picker: the character you play is listed before its own recipes are read", wb:IsShown() and wb:GetText() == "Mainchar" and plain(wt:GetText()):find("no recipes read yet  (1 of 2", 1, true)
+                and #U.entries == 0 and U.empty:GetText():find("Open your profession window", 1, true) and plain(U:CharLines()[1]) == "Mainchar  no recipes read yet", plain(wt:GetText()) .. " / " .. U.empty:GetText())
+            click()
+            ok("picker: and the other character's recipes are one click away", S2.recWho == alt and names() == "Test Blade" and head():find("Altchar: 1 recipe", 1, true), names())
+            AHProfitDB.rec = {}
+            U:Refresh()
+            ok("no recipes at all keeps the first-use message and no picker", #U.entries == 0 and U.empty:GetText():find("Open your profession window", 1, true) and not wb:IsShown(), U.empty:GetText())
+            U.tabs.bags.scripts.OnClick[1]()
+            AHProfitDB.rec = { [main] = { [5] = blade }, [alt] = { [7] = blade } }
+            U:Refresh()
+            ok("picker: only on the Recipes tab", not wb:IsShown() and not wt:IsShown())
+            GameTooltip, UnitName = nil, nil
+            AHProfitDB.rec, AHProfitDB.bags, AHProfitDB.bank = nil, nil, nil
+            price(900002, was2, 9)
         end
         AHProfitDB.bank = { [X.me()] = { t = W.time, items = { { 900001, 3, 0 } } } }
         U.tabs.bags.scripts.OnClick[1]()

@@ -35,12 +35,19 @@ ns.db = function() return DB end
 local function houseKey()
     return (GetRealmName and GetRealmName() or "?") .. "|" .. (UnitFactionGroup and UnitFactionGroup("player") or "?")
 end
-local function live()
+local function stamp(v) return type(v) == "number" and not secret(v) and v >= 0 and v <= 1e10 end
+-- Repair the layer's shape without walking the entire price book for each item lookup.
+local function priceLayer(store)
     local k = houseKey()
-    local L = DB.live[k]
-    if not L then L = { p = {}, q = {}, t = {}, full = 0 }; DB.live[k] = L end
+    local L = store[k]
+    if type(L) ~= "table" or secret(L) then L = {}; store[k] = L end
+    if type(L.p) ~= "table" or secret(L.p) then L.p = {} end
+    if type(L.q) ~= "table" or secret(L.q) then L.q = {} end
+    if type(L.t) ~= "table" or secret(L.t) then L.t = {} end
+    if not stamp(L.full) then L.full = 0 end
     return L
 end
+local function live() return priceLayer(DB.live) end
 ns.live = live
 
 -- Saved-data version (DB.v): 1 added DB.shared (guild prices), 2 added DB.hist (daily history of your own scans),
@@ -54,19 +61,18 @@ local KNOWN_V, MAX_HOUSES, SHARED_KEEP = 3, 8, 43200
 local spare = { p = {}, q = {}, t = {}, full = 0, from = {} }
 local function shared()
     if DB.v ~= KNOWN_V then return spare end
-    local k = houseKey()
-    local H = DB.shared[k]
-    if not H then H = { p = {}, q = {}, t = {}, full = 0, from = {} }; DB.shared[k] = H end
+    local H = priceLayer(DB.shared)
+    if type(H.from) ~= "table" or secret(H.from) then H.from = {} end
     return H
 end
 ns.shared = shared
 ns.sharedOK = function() return DB ~= nil and DB.v == KNOWN_V end
-local function okNum(v, max) return type(v) == "number" and v >= 0 and v <= max and v == math.floor(v) end
+local function okNum(v, max) return type(v) == "number" and not secret(v) and v >= 0 and v <= max and v == math.floor(v) end
 -- Drops received prices older than 12 hours and sender names no stored price uses. Returns the item count.
 local function pruneShared(H)
     local oldest, used, n = now() - SHARED_KEEP, {}, 0
     for id, t in pairs(H.t) do
-        if t < oldest then H.p[id], H.q[id], H.t[id] = nil, nil, nil
+        if not stamp(t) or t < oldest then H.p[id], H.q[id], H.t[id] = nil, nil, nil
         else used[t] = true; n = n + 1 end
     end
     for t in pairs(H.from) do if not used[t] then H.from[t] = nil end end
@@ -160,18 +166,120 @@ local function auctionator(id)
 end
 ns.auctionatorPrice = auctionator
 
--- Returns price per unit (copper), quantity listed, time seen, source ("scan", "guild", "auctionator" or "feed")
--- and, for "guild", the sender's name. Order: your own scan when it is at most 2 hours old (always, whatever the
+-- TradeSkillMaster (optional): its public API, TSM_API.GetCustomPriceValue(source, "i:<id>"), gives this realm's
+-- and faction's AuctionDB prices, which TSM's desktop app downloads from Blizzard's auction feed. Asked: the minimum
+-- buyout (DBMinBuyout, the lowest auction at TSM's last data), or with DB.tsmSource == "market" its market value
+-- (DBMarket, a 14-day weighted average of listings). When the asked one has no value (nothing listed in TSM's last
+-- data), the other one fills in, and the label says which one it is. TSM's API gives neither a listed count nor the
+-- data's time: the count is nil and the time is now. Every call goes through pcall; with DB.useTSM == false, or
+-- without TSM, this returns nothing. Answers are kept for a minute.
+local TSM_KEEP = 60
+local TSM_NAME = { DBMinBuyout = "TSM min buyout", DBMarket = "TSM market" }
+local tsmCache, tsmAt = {}, 0
+local function tsmApi()
+    return type(TSM_API) == "table" and type(TSM_API.GetCustomPriceValue) == "function" and TSM_API or nil
+end
+ns.tsmLoaded = function() return tsmApi() ~= nil end
+-- mode: "min" (minimum buyout, market value filling in), "market" (the other way round) or "minonly" (no fill-in).
+local TSM_ORDER = { min = { "DBMinBuyout", "DBMarket" }, market = { "DBMarket", "DBMinBuyout" }, minonly = { "DBMinBuyout" } }
+local function tsm(id, mode)
+    if not DB or DB.useTSM == false then return end
+    local api = tsmApi()
+    if not api then return end
+    local order = TSM_ORDER[mode] or TSM_ORDER[DB.tsmSource == "market" and "market" or "min"]
+    local t = now()
+    if t - tsmAt > TSM_KEEP or t < tsmAt then tsmCache, tsmAt = {}, t end
+    local key = order[1] .. #order .. ":" .. id
+    local c = tsmCache[key]
+    if c == nil then
+        c = false
+        for _, s in ipairs(order) do
+            local ok, p = pcall(api.GetCustomPriceValue, s, "i:" .. id)
+            if ok and not secret(p) and type(p) == "number" and p >= 1 and p <= 1e12 then
+                c = { math.floor(p + 0.5), TSM_NAME[s] }
+                break
+            end
+        end
+        tsmCache[key] = c
+    end
+    if c then return c[1], c[2] end
+end
+ns.tsmPrice = tsm
+
+-- AH Profit's own market value, for everyone without TSM: History.lua's 4th part, ns.hist[4] = { time, faction
+-- (1 Alliance, 2 Horde), { itemID, value in the latest snapshot (0 = not listed), 14-day market value, ... } }.
+-- Worked out on the server from every listing the way TSM's AuctionDB does it (the cheapest 15-30% of what is
+-- listed, outliers dropped, averaged; then a weighted average of 14 days, recent days counting most).
+local mkIdx, mkFor
+local function marketLookup(id)
+    local H = ns.hist
+    local M = type(H) == "table" and H[4]
+    if type(M) ~= "table" or type(M[1]) ~= "number" or type(M[3]) ~= "table" then return end
+    if UnitFactionGroup and (M[2] == 1 or M[2] == 2) and UnitFactionGroup("player") ~= (M[2] == 2 and "Horde" or "Alliance") then return end
+    if mkFor ~= M then
+        mkIdx, mkFor = {}, M
+        local f = M[3]
+        for i = 1, #f - 2, 3 do mkIdx[f[i]] = i end
+    end
+    local i = mkIdx[id]
+    local v = i and M[3][i + 2]
+    if type(v) == "number" and v >= 1 then return v, M[1] end
+end
+ns.marketPrice = marketLookup
+-- Which house price comes first: "min" (the lowest listing) or "market" (the market value). Your choice (/ahp tsm
+-- min|market) when you made one; else the minimum buyout with TSM loaded, the market value without it.
+local function houseMode()
+    if DB and (DB.tsmSource == "min" or DB.tsmSource == "market") then return DB.tsmSource end
+    return tsmApi() and "min" or "market"
+end
+ns.houseMode = houseMode
+-- For the Prices tab's status line: which house price comes first (empty when it is the plain lowest listing).
+ns.housePriceText = function()
+    if not DB or DB.useTSM == false then return "" end
+    local mk = houseMode() == "market"
+    if tsmApi() then return " (TSM's " .. (mk and "market value" or "minimum buyout") .. " first)" end
+    return (mk and marketLookup ~= nil and type(ns.hist) == "table" and type(ns.hist[4]) == "table") and " (its 14-day market value first)" or ""
+end
+
+-- Returns price per unit (copper), quantity listed, time seen, source ("scan", "tsm", "guild", "auctionator" or
+-- "feed") and, for "guild", the sender's name (for "tsm", which TSM price it is).
+-- With TradeSkillMaster loaded and on, its price comes first; only your own scan from the last 30 minutes beats
+-- it (you saw the auction house yourself after TSM's last data, which is at best about an hour old). Without a TSM
+-- price for the item, the order below applies unchanged.
+-- Without TSM: your own scan when it is at most 2 hours old (always, whatever the
 -- feed's age or a guild member's claim), then a guild member's scan newer than yours, then your older scan, then
 -- the bundled feed. A scan older than the feed loses to the feed. When there is no scan of yours or the guild's, or
 -- the newest is more than 24 hours old, a price Auctionator saw today comes before them (its listed count is nil),
 -- unless a complete scan of yours or the guild's since Auctionator's day started did not have the item.
-local OWN_FRESH, AUC_AFTER = 7200, 86400
-local function lookup(id)
+-- Without TSM (or with it but no TSM value for the item), AH Profit's own 14-day market value takes TSM's place when
+-- the market value is the chosen house price (the default without TSM): only your scan from the last 30 minutes
+-- beats it. Its listed count is the feed's when the feed is the same snapshot; its time is the snapshot's.
+-- With "min" chosen, the feed's lowest listing is the minimum buyout, so the order below applies, and the market
+-- value only fills in when nothing else knows the item. /ahp tsm off turns both TSM and the market value off.
+-- want == "min" (deals, undercut checks: they need what you can buy or sell against right now) skips any market
+-- value, TSM's included.
+local OWN_FRESH, OWN_OVER_TSM, AUC_AFTER = 7200, 1800, 86400
+local function lookup(id, want)
     local L, H = live(), shared()
     local lp, lt = L.p[id], L.t[id]
+    if not stamp(lt) then lp = nil end
+    if lp and now() - lt <= OWN_OVER_TSM then return lp, L.q[id], lt, "scan" end
+    local on = DB and DB.useTSM ~= false
+    local mode = houseMode()
+    local tp, tname = tsm(id, want == "min" and "minonly" or mode)
+    if tp then return tp, nil, now(), "tsm", tname end
+    if want ~= "min" then
+        if on and mode == "market" then
+            local mp, mt = marketLookup(id)
+            if mp then
+                local _, sq, st = seedLookup(id)
+                return mp, st == mt and sq or nil, mt, "market"
+            end
+        end
+    end
     if lp and now() - lt <= OWN_FRESH then return lp, L.q[id], lt, "scan" end
     local gp, gt = H.p[id], H.t[id]
+    if not stamp(gt) then gp = nil end
     local newest = math.max(lp and lt or 0, gp and gt or 0)
     -- A complete scan (yours or the guild's) since Auctionator's day started is the whole truth: an item not in it
     -- is not listed, and Auctionator's older sighting from the same day does not bring it back.
@@ -187,11 +295,17 @@ local function lookup(id)
     if gp and (not lp or gt > lt) then return gp, H.q[id], gt, "guild", H.from[gt] end
     if lp then return lp, L.q[id], lt, "scan" end
     if sp then return sp, sq, st, "feed" end
+    if want ~= "min" and on then
+        local mp, mt = marketLookup(id)
+        if mp then return mp, nil, mt, "market" end
+    end
 end
 ns.lookup = lookup
 -- How a price's source is shown: "scan 5m ago", "guild (Name, 20m ago)", "Auctionator, today", "feed 1h ago".
 local function srcLabel(src, t, from)
     if src == "auctionator" then return "Auctionator, today" end
+    if src == "tsm" then return type(from) == "string" and from or "TSM" end
+    if src == "market" then return "market value, " .. age(t) end
     if src == "guild" then return "guild (" .. (type(from) == "string" and from or "a guild member") .. ", " .. age(t) .. ")" end
     return (src == "scan" and "scan " or "feed ") .. age(t)
 end
@@ -640,7 +754,7 @@ f:SetScript("OnEvent", function(_, ev, a1)
         if DB.autoV ~= 3 then DB.autoscan = true; DB.autoV = 3 end   -- on again: the scan now stands still while you sell
         if DB.sync == nil then DB.sync = true end
         if DB.cut ~= 5 and DB.cut ~= 15 then DB.cut = 5 end
-        DB.live = DB.live or {}
+        if type(DB.live) ~= "table" or secret(DB.live) then DB.live = {} end
         loadShared()
         f:RegisterEvent("PLAYER_LOGOUT")
         if ns.tools then
@@ -730,6 +844,17 @@ SlashCmdList["AHPROFIT"] = function(msg)
         DB.useAuctionator = msg == "auctionator on"
         say("Auctionator prices " .. msg:sub(13) .. "." .. ((DB.useAuctionator and not (type(Auctionator) == "table" and type(Auctionator.API) == "table")) and " Auctionator is not loaded." or ""))
         if ns.ui then ns.ui:Refresh() end
+    elseif msg == "tsm on" or msg == "tsm off" or msg == "tsm min" or msg == "tsm market" then
+        if msg == "tsm min" or msg == "tsm market" then DB.tsmSource = msg:sub(5); DB.useTSM = true
+        else DB.useTSM = msg == "tsm on" end
+        local what = houseMode() == "market" and "market value" or "minimum buyout"
+        if tsmApi() then
+            say("TSM prices " .. (DB.useTSM == false and "off." or ("on, " .. what .. " first.")))
+        else
+            say("TradeSkillMaster is not loaded. " .. (DB.useTSM == false and "AH Profit's market value off: the lowest listing is used."
+                or ("AH Profit's own feed gives the " .. what .. (what == "market value" and " (14 days, worked out like TSM's)" or " (the lowest listing)") .. ".")))
+        end
+        if ns.ui then ns.ui:Refresh() end
     elseif msg == "sync on" or msg == "sync off" then DB.sync = msg == "sync on"; say("guild sharing " .. msg:sub(6) .. ".")
     elseif msg == "share" then if ns.sync then ns.sync.broadcast() end
     elseif msg:match("^progress ") and ns.progress and ns.progress.slash(msg:sub(10)) then
@@ -740,9 +865,19 @@ SlashCmdList["AHPROFIT"] = function(msg)
         for _ in pairs(L.p) do n = n + 1 end
         say(n .. " items from your scans" .. (L.full > 0 and (", last full scan " .. age(L.full)) or ", no full scan yet")
             .. ". Bundled feed: " .. (ns.seed and (ns.seed.n .. " items, " .. ns.seed.label .. ", " .. age(ns.seed.t)) or "none") .. ".")
+        if not tsmApi() then
+            local M = type(ns.hist) == "table" and type(ns.hist[4]) == "table" and ns.hist[4]
+            say("House price: " .. ((DB.useTSM == false or houseMode() == "min") and "the lowest listing (/ahp tsm market for the market value)"
+                or ("AH Profit's 14-day market value" .. (M and type(M[1]) == "number" and (", " .. age(M[1])) or ", missing (run the updater, then /reload)")
+                    .. "; only your own scan from the last 30 minutes beats it (/ahp tsm min for the lowest listing)")) .. ".")
+        end
         say("/ahp bags | session | session start | session stop | prices | deals | recipes | auctions")
         if ns.extra then say(ns.extra.nodeCount() .. " gathering nodes seen by you and your guild.") end
         if ns.sync then say(ns.sync.status()) end
+        if tsmApi() then
+            say("TSM: " .. (DB.useTSM == false and "off" or ("on, its " .. (houseMode() == "market" and "market value" or "minimum buyout")
+                .. " comes first; only your own scan from the last 30 minutes beats it")) .. ".")
+        end
         if type(Auctionator) == "table" and type(Auctionator.API) == "table" then
             say("Auctionator: " .. (DB.useAuctionator == false and "off" or "on, its prices seen today fill in when yours are missing or over a day old") .. ".")
         end

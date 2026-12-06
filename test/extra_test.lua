@@ -37,6 +37,8 @@ function GetMerchantNumItems() return #cur.shop end
 function GetMerchantItemID(i) return cur.shop[i][1] end
 C_MerchantFrame = { GetItemInfo = function(i) local s = cur.shop[i]; return { price = s[2], stackCount = s[3], hasExtendedCost = s[4] == true } end }
 C_TradeSkillUI = {
+    IsTradeSkillLinked = function() return false end, IsTradeSkillGuild = function() return false end,
+    IsTradeSkillGuildMember = function() return false end, IsNPCCrafting = function() return false end, IsTradeSkillReady = function() return true end,
     GetAllRecipeIDs = function() local t = {}; for id in pairs(cur.recipes) do t[#t + 1] = id end; table.sort(t); return t end,
     GetRecipeInfo = function(id) local r = cur.recipes[id]; return { recipeID = id, name = r.name, learned = r.learned ~= false } end,
     GetRecipeSchematic = function(id, recraft) assert(recraft == false); return cur.recipes[id].sc end,
@@ -86,10 +88,10 @@ local function run(sec)
     end
     W.time = stop
 end
-local function client(name, guild)
-    local c = { name = name, frames = {}, prefix = {}, ns = {}, guild = guild ~= false, bag = {}, tabs = {}, shop = {}, recipes = {}, prof = "Blacksmithing", ui = {} }
+local function client(name, guild, saved, bags)
+    local c = { name = name, frames = {}, prefix = {}, ns = {}, guild = guild ~= false, bag = bags or {}, tabs = {}, shop = {}, recipes = {}, prof = "Blacksmithing", ui = {} }
     clients[#clients + 1] = c
-    cur = c; AHProfitDB = nil
+    cur = c; AHProfitDB = saved
     for _, f in ipairs({ "FarmData.lua", "Core.lua", "Sync.lua", "Tools.lua", "Extra.lua" }) do assert(loadfile("AHProfit/" .. f))("AHProfit", c.ns) end
     c.ns.ui = { OnExtra = function(_, kind) c.ui[kind] = (c.ui[kind] or 0) + 1 end, OnTools = function() end }
     fire(c, "ADDON_LOADED", "AHProfit"); c.db = AHProfitDB; c.slash = SlashCmdList.AHPROFIT
@@ -112,7 +114,9 @@ do
     a.tabs = { 6, 7 }
     a.bag[6] = { { 2840, 20 }, false, { 100, 7 } }; a.bag[7] = { { 2840, 5 }, { 200, 1, true } }
     ok("bank never seen is nil, not empty", as(a).bank() == nil)
+    local rec = a.ui.rec or 0
     fire(a, "BANKFRAME_OPENED"); run(1)
+    ok("opening the bank refreshes recipes", a.ui.rec == rec + 1)
     local list, at = as(a).bank()
     local by = {}
     for _, it in ipairs(list or {}) do by[it.id] = it end
@@ -120,6 +124,9 @@ do
     ok("window told the bank changed", (a.ui.bags or 0) >= 1)
     a.bag[6][2] = { 2770, 4 }; fire(a, "BAG_UPDATE_DELAYED")
     ok("change while open is read", #as(a).bank() == 4)
+    rec = a.ui.rec or 0
+    fire(a, "PLAYERBANKSLOTS_CHANGED")
+    ok("a bank slot change refreshes recipes", a.ui.rec == rec + 1)
     fire(a, "BANKFRAME_CLOSED"); a.bag[6] = {}; a.bag[7] = {}; fire(a, "BAG_UPDATE_DELAYED")
     ok("closed bank keeps what was last seen", #as(a).bank() == 4)
     local rows = a.ns.tools.advise(as(a).bank(), 5)
@@ -131,6 +138,16 @@ do
     fire(b, "BANKFRAME_OPENED"); run(1)
     local lb = as(b).bank()
     ok("older bank layout is read too", lb and #lb == 1 and lb[1].n == 5, lb and #lb)
+    b.bag[0], b.bag[5], b.bag[7] = { false }, { { 2840, 2 } }, { { 100, 4 } }
+    for flag, value in pairs({ NUM_TOTAL_EQUIPPED_BAG_SLOTS = 5, NUM_REAGENTBAG_SLOTS = 1 }) do
+        _G[flag] = value
+        fire(b, "BAG_UPDATE_DELAYED"); run(3)
+        local items = b.db.bags["Ahmed-Realm"].items
+        ok(flag .. " identifies the carried reagent bag without the enum", #items == 1 and items[1][1] == 2840 and items[1][2] == 2)
+        lb = as(b).bank()
+        ok(flag .. ": legacy bank skips the reagent bag and reads the last bank bag", #lb == 1 and lb[1].id == 100 and lb[1].n == 7)
+        _G[flag] = nil
+    end
     BANK_CONTAINER, NUM_BAG_SLOTS, NUM_BANKBAGSLOTS = nil, nil, nil
 end
 
@@ -367,6 +384,238 @@ do
     ok("tooltip flags a price below vendor", #tip == 1 and tip[1]:find("Below vendor price", 1, true) and tip[1]:find("=> +3c", 1, true), tip[1])
     tip = {}; as(a).tipLine(tt, 5555, nil)
     ok("tooltip stays quiet for an unknown item", #tip == 0)
+end
+
+-- ---- alts: one account-wide save, separate learned recipes and stock for each character
+do
+    local function craft(name, out, ...)
+        local mats, slots = { ... }, {}
+        for i = 1, #mats, 2 do slots[#slots + 1] = { reagentType = 1, quantityRequired = mats[i + 1], reagents = { { itemID = mats[i] } } } end
+        return { name = name, sc = { outputItemID = out, quantityMin = 1, quantityMax = 1, reagentSlotSchematics = slots } }
+    end
+    Enum.BagIndex = { ReagentBag = 5 }
+    local alt = client("Ada", false, nil, { [0] = { { 2840, 1 }, { 2880, 1, true } }, [4] = { { 2840, 1 } }, [5] = { { 2840, 1 } }, [6] = { { 2840, 2, true } } })
+    local D, ak = alt.db, "Ada-Realm"
+    local first = D.bags[ak]
+    ok("login saves carried and reagent bags, not the bank", first.t == GetServerTime() and #first.items == 2 and first.items[1][1] == 2840 and first.items[1][2] == 3 and #first.items[1] == 2)
+    alt.recipes = { [20] = craft("Flux Blade", 200, 2840, 4, 2840, 4, 2880, 1) }; as(alt).readRecipes()
+    alt.prof, alt.recipes = "Alchemy", { [21] = craft("Brew", 201, 2840, 2) }; as(alt).readRecipes()
+    alt.tabs = { 6 }; fire(alt, "BANKFRAME_OPENED"); run(1); fire(alt, "BANKFRAME_CLOSED")
+    local reads, bags, shown = 0, alt.ns.tools.bags, nil
+    alt.ns.tools.bags = function(ids) reads = reads + 1; return bags(ids) end
+    alt.ns.ui.OnExtra = function(_, kind) if kind == "rec" then shown = D.bags[ak] end end
+    for i = 1, 5 do
+        alt.bag[5][1][2] = i; fire(alt, "BAG_UPDATE_DELAYED"); run(0.5)
+    end
+    ok("bag change bursts do not take immediate snapshots", reads == 0 and D.bags[ak] == first and not shown)
+    run(0.5)
+    ok("five bag events cause one read with the last quantity", reads == 1 and D.bags[ak].items[1][2] == 7 and D.bags[ak].t > first.t)
+    ok("recipes see the new bag snapshot when notified", shown == D.bags[ak])
+    alt.bag[5][1][2] = 2; fire(alt, "BAG_UPDATE_DELAYED"); run(1)
+    ok("no leftover timer saves early in the next window", reads == 1)
+    fire(alt, "PLAYER_LOGOUT")
+    local saved = D.bags[ak]
+    ok("logout flushes the pending bag change", saved.items[1][2] == 4 and saved.t == GetServerTime())
+    Enum.BagIndex = nil
+    local main = client("Zora", false, D, { [0] = { { 2840, 9 } }, [5] = { { 2840, 100 } } })
+    local Xm, mk = as(main), "Zora-Realm"
+    local chars = Xm.chars()
+    ok("login keeps the alt's bags and does not mistake an older bank bag for a reagent bag", D.bags[ak] == saved and D.bags[mk].items[1][2] == 9)
+    ok("current character comes first even without recipes", #chars == 2 and chars[1].key == mk and chars[1].name == "Zora" and chars[1].me and chars[1].recipes == 0 and #chars[1].profs == 0 and chars[1].bankT == nil)
+    ok("alt professions are sorted and snapshot times are per key", chars[2].key == ak and chars[2].me == false and chars[2].recipes == 2 and table.concat(chars[2].profs, ",") == "Alchemy,Blacksmithing" and chars[2].bagsT == saved.t and chars[2].bankT == D.bank[ak].t)
+    main.prof, main.recipes = "Tailoring", { [42] = craft("Linen Wrap", 201, 2840, 10) }; Xm.readRecipes()
+    price(main, 2840, 50, 100); price(main, 200, 1000, 2)
+    main.bag[0][1][2] = 1                                       -- saved was nine, live is one
+    local r = Xm.recipes(5)[1]
+    ok("current recipes use live bags, not their last snapshot", r.rid == 42 and #Xm.recipes(5, mk) == 1 and r.prof == "Tailoring" and r.mats[1].have == 1 and r.missing == 450 and r.stockT == nil)
+    local rows = Xm.recipes(5, ak)
+    ok("only the selected character's learned recipes are returned", #rows == 2 and rows[1].rid == 21 and rows[2].rid == 20 and Xm.recipe(42, 5, ak) == nil and Xm.recipe(20, 5) == nil)
+    r = Xm.recipe(20, 5, ak)
+    ok("the same stock is not used twice within a craft", r.mats[1].have == 4 and r.mats[2].have == 2 and r.mats[3].have == 1 and r.stockT == D.bank[ak].t)
+    ok("a covered unpriced mat needs no purchase; the shortage is priced", r.profit == nil and r.cost == 400 and r.missing == 100 and r.profitHave == 850 and r.own == 950 - 47 * 8 - 25)
+    ok("each listed recipe starts with all the stock; sort stays buy-everything", rows[1].profit == -60 and rows[1].missing == 0 and rows[1].profitHave == 40 and rows[2].profitHave == r.profitHave)
+    table.remove(saved.items, 2)
+    r = Xm.recipe(20, 5, ak)
+    ok("an uncovered unpriced mat leaves missing and profitHave unknown", r.mats[3].have == 0 and r.missing == nil and r.profitHave == nil)
+    D.bank[mk] = { t = GetServerTime() - 10, items = { { 2840, 2, 2 } } }
+    r = Xm.recipe(42, 5, mk)
+    ok("live bags combine with the player's saved bank, including bound reagents", r.mats[1].have == 3 and r.missing == 350 and r.stockT == D.bank[mk].t)
+    D.rec[mk][42].out = 999
+    r = Xm.recipe(42, 5)
+    ok("a known shortage but unknown output gives no profitHave", r.how == nil and r.missing == 350 and r.profitHave == nil)
+    D.bank[ak].t = saved.t + 30
+    ok("alt stock age uses the older snapshot even when the bags are older", Xm.recipe(21, 5, ak).stockT == saved.t)
+    D.rec["Bea-Other-Realm"] = { [42] = D.rec[mk][42] }; D.bags["StockOnly-Realm"] = saved
+    chars = Xm.chars()
+    ok("alts sort by key, display only the name and exclude stock-only characters", #chars == 3 and chars[1].key == mk and chars[2].key == ak and chars[3].key == "Bea-Other-Realm" and chars[3].name == "Bea" and chars[3].bagsT == nil)
+    ok("unknown character never falls back to the current recipes", #Xm.recipes(5, "Gone-Realm") == 0 and Xm.recipe(42, 5, "Gone-Realm") == nil)
+    local old, hidden = issecretvalue, {}
+    issecretvalue = function(v) return v == hidden or v == 888888 or v == "Hidden-Realm" end
+    D.rec[ak][22], D.rec[ak][23], D.rec[ak][24] = false, hidden, { n = "Bad", out = 200, lo = 1, hi = 1, prof = "Alchemy", mats = { 2840, 888888 } }
+    D.rec["Hidden-Realm"], D.rec[1] = D.rec[ak], D.rec[ak]
+    saved.items = { hidden, false, { 2840, 888888 }, { 2840, -3 }, { 2840, 1 } }; D.bank[ak].t = 888888
+    D.buy = hidden
+    r = Xm.recipe(21, 5, ak)
+    ok("malformed and secret recipes, character keys and quantities are skipped", #Xm.chars() == 3 and Xm.chars()[2].recipes == 2 and #Xm.recipes(5, ak) == 2 and #Xm.recipes(5, "Hidden-Realm") == 0 and r.mats[1].have == 1 and r.missing == 50 and r.stockT == saved.t)
+    D.rec, D.bags, D.bank = false, hidden, 1
+    ok("unreadable saved maps leave only the current character", #Xm.recipes(5) == 0 and #Xm.chars() == 1 and Xm.chars()[1].bagsT == nil)
+    issecretvalue = old
+end
+
+-- Without timers the first eligible event saves synchronously; later events wait for the next window.
+do
+    local c = client("Timerless", false, nil, { [0] = { { 2840, 9 } } })
+    run(3)
+    local timer, k = C_Timer, "Timerless-Realm"; C_Timer = nil
+    for i = 1, 5 do
+        c.bag[0][1][2] = i; fire(c, "BAG_UPDATE_DELAYED")
+        if i < 5 then run(0.5) end
+    end
+    ok("without timers five events save only the first quantity", c.db.bags[k].items[1][2] == 1 and c.ui.rec == 1)
+    run(1); fire(c, "BAG_UPDATE_DELAYED")
+    ok("without timers saving resumes at three seconds", c.db.bags[k].items[1][2] == 5 and c.ui.rec == 2)
+    C_Timer = timer
+end
+
+-- ---- house metadata labels the estimate without filtering another character's book
+local function savedRecipe(prof)
+    return { n = "Blade", prof = prof, out = 300, lo = 1, hi = 2, mats = { 2840, 1 } }
+end
+do
+    local faction = UnitFactionGroup
+    UnitFactionGroup = function(unit) assert(unit == "player"); return "Horde" end
+    local h = client("Rook", false); local D = h.db
+    UnitFactionGroup = faction
+    local c = client("Lark", false, D); local Xc = as(c)
+    D.rec = {}; local book = { [8] = savedRecipe("Blacksmithing") }
+    for _, k in ipairs({ "Rook-Realm", "Same-Realm", "Far-Other-Realm", "Old-Realm" }) do D.rec[k] = book end
+    ok("each login saves its own faction", D.house and D.house["Rook-Realm"] == "Horde" and D.house["Lark-Realm"] == "Alliance")
+    D.house = D.house or {}; D.house["Same-Realm"], D.house["Far-Other-Realm"] = "Alliance", "Alliance"
+    D.rec["Empty-Realm"], D.rec["Broken-Realm"] = {}, { [9] = {} }
+    local by = {}; for _, r in ipairs(Xc.chars()) do by[r.key] = r end
+    ok("alts with empty or invalid-only recipe books are not selectable", not by["Empty-Realm"] and not by["Broken-Realm"])
+    ok("same house needs both realm and faction", by["Lark-Realm"].sameHouse == true and by["Same-Realm"].sameHouse == true and by["Rook-Realm"].faction == "Horde" and by["Rook-Realm"].sameHouse == false and by["Far-Other-Realm"].sameHouse == false)
+    ok("legacy faction stays unknown and its recipe stays selectable", by["Old-Realm"].faction == nil and by["Old-Realm"].sameHouse == nil and #Xc.recipes(5, "Old-Realm") == 1)
+end
+
+-- Saved numeric bounds apply to every pair, not just the first reagent.
+do
+    local c = client("Bounds", false); local Xc, last = as(c), 1e7 - 1
+    local r = savedRecipe("Blacksmithing")
+    r.out, r.lo, r.hi, r.mats = last, 1e6, 1e6, { 2840, 1, last, 1e6 }
+    c.db.rec = { [Xc.me()] = { [last] = r, [1e7] = r } }
+    local rows = Xc.recipes(5)
+    ok("largest allowed ids and quantities are kept; recipe id 1e7 is skipped", #rows == 1 and rows[1].rid == last)
+    local function rejects(t, k, v)
+        local old = t[k]; t[k] = v
+        local row = Xc.recipe(last, 5); t[k] = old
+        return row == nil
+    end
+    ok("output ids stop below 1e7", rejects(r, "out", 1e7))
+    ok("minimum yield must be whole", rejects(r, "lo", 1.5))
+    ok("maximum yield stops at 1e6", rejects(r, "hi", 1e6 + 1))
+    ok("later material ids stop below 1e7", rejects(r.mats, 3, 1e7))
+    ok("later material quantities are whole and at most 1e6", rejects(r.mats, 4, 1.5) and rejects(r.mats, 4, 1e6 + 1))
+    r.mats[99], r.mats[100] = 2840, 1e6 + 1
+    ok("a gap cannot hide a corrupt material pair", Xc.recipe(last, 5) == nil)
+    r.mats[99], r.mats[100] = nil, nil
+    r.lo, r.hi, r.mats[4] = 1e308, 1e308, 1e308
+    ok("overflow-sized yields and costs never reach the recipe list", #Xc.recipes(5) == 0)
+end
+
+-- Only a ready, personal profession can replace an earlier complete read.
+do
+    local c = client("Smith", false); local Xc, TS = as(c), C_TradeSkillUI
+    local r, sc = savedRecipe("Blacksmithing"), a.recipes[12].sc
+    local k = "Smith-Realm"; c.db.rec = {}; c.recipes = { [2] = { sc = sc } }
+    for _, flag in ipairs({ "IsTradeSkillLinked", "IsTradeSkillGuild", "IsTradeSkillGuildMember", "IsNPCCrafting", "IsTradeSkillReady" }) do
+        local old = TS[flag]; TS[flag] = function() return flag ~= "IsTradeSkillReady" end
+        local book = { [1] = r }; c.db.rec[k] = book
+        ok(flag .. " refuses both writes and pruning", Xc.readRecipes() == 0 and book[1] == r and book[2] == nil)
+        TS[flag] = old
+    end
+    local linked = TS.IsTradeSkillLinked
+    TS.IsTradeSkillLinked = function() error("unavailable") end; local book = { [1] = r }; c.db.rec[k] = book
+    local success, n = pcall(Xc.readRecipes)
+    ok("a failing ownership check leaves the book alone", success and n == 0 and book[1] == r and not book[2])
+    TS.IsTradeSkillLinked = nil; book = { [1] = r }; c.db.rec[k] = book
+    success, n = pcall(Xc.readRecipes)
+    ok("a check the client lacks still adds recipes but never prunes", success and n == 1 and book[1] == r and book[2] ~= nil)
+    TS.IsTradeSkillLinked = linked
+    local book = { [1] = r, [3] = r }; c.db.rec[k] = book; c.recipes[3] = { name = "Still learned" }
+    Xc.readRecipes()
+    ok("one nil learned schematic vetoes all pruning", book[3] == r and book[1] == r and book[2] ~= nil)
+    c.recipes[3].sc = sc; Xc.readRecipes()
+    ok("complete read prunes only absent recipes", not book[1] and book[2] and book[3].n == "Still learned")
+    c.recipes[2].learned, c.recipes[3].learned = false, false; Xc.readRecipes()
+    ok("ready list with every recipe unlearned clears this profession", next(book) == nil)
+end
+
+-- Roster reconciliation never derives a drop from the open profession or from an incomplete list.
+do
+    local r, s = savedRecipe("Blacksmithing"), savedRecipe("Alchemy")
+    local mine, alt = { [1] = r, [2] = s }, { [1] = r }
+    local D = { rec = { ["Mixer-Realm"] = mine, ["Other-Realm"] = alt } }
+    GetProfessions = function() return nil, 2, nil, nil, 5 end
+    GetProfessionInfo = function(i) return i == 2 and "Alchemy" or "Cooking" end
+    local c = client("Mixer", false, D)
+    ok("login reads sparse profession indices and prunes only this character", not mine[1] and mine[2] == s and alt[1] == r)
+    mine[1] = r; GetProfessionInfo = function(i) if i == 5 then error("loading") end return "Alchemy" end
+    fire(c, "SKILL_LINES_CHANGED"); ok("an unreadable profession vetoes the whole roster", mine[1] == r)
+    GetProfessions = function() end
+    fire(c, "SKILL_LINES_CHANGED"); ok("an empty unconfirmed roster cannot remove recipes", mine[2] == s and mine[1] == r)
+    GetProfessions, GetProfessionInfo = nil, nil
+    local line = { name = "Alchemy", skillID = 171, rank = 75 }
+    C_SkillInfo = { GetNumSkillLines = function() return 2 end, GetSkillLineInfo = function(i) if i == 1 then return line end end }
+    fire(c, "SKILL_LINES_CHANGED"); ok("a missing skill line vetoes pruning", mine[1] == r)
+    C_SkillInfo.GetSkillLineInfo = function(i) if i == 2 then return { name = "Skills", isHeader = true, isExpanded = false } end return line end
+    fire(c, "SKILL_LINES_CHANGED"); ok("a collapsed skill header may hide a profession", mine[1] == r)
+    C_SkillInfo.GetNumSkillLines = function() return 1 end
+    fire(c, "SKILL_LINES_CHANGED"); ok("skill change reconciles a complete skill-line roster", not mine[1] and mine[2] == s and alt[1] == r)
+    C_SkillInfo = nil
+end
+
+do
+    local c = client("Porter", false, nil, { [0] = { { 2840, 1 }, false } }); local Xc, T = as(c), c.ns.tools
+    local k = "Porter-Realm"; c.db.rec = { [k] = { [1] = savedRecipe("Blacksmithing") } }
+    local snap = c.db.bags[k]; snap.t = GetServerTime() - 600
+    local C = C_Container; local slots, info = C.GetContainerNumSlots, C.GetContainerItemInfo
+    local list, by, complete = T.bags(); ok("a readable empty slot is still a complete read", complete == true and #list == 1 and by[2840].n == 1)
+    C.GetContainerNumSlots = function(b) if b == 4 then error("loading") end return slots(b) end
+    list, by, complete = T.bags(); ok("one failed bag returns partial data and false", complete == false and #list == 1 and by[2840].n == 1)
+    C.GetContainerNumSlots = function() return 0 end
+    list, by, complete = T.bags(); ok("a zero-size backpack at login is not confirmation of empty bags", complete == false)
+    C.GetContainerNumSlots = slots; C.GetContainerItemInfo = function() error("loading") end
+    fire(c, "PLAYER_LOGOUT"); local r = Xc.recipe(1, 5)
+    ok("failed slots preserve the last good bag snapshot", c.db.bags[k] == snap)
+    ok("unreadable live bags use the saved quantities and age", r.stockT == snap.t and r.bagsLive == false and r.mats[1].have == 1)
+    C.GetContainerItemInfo = function() return { itemID = 2840 } end
+    list, by, complete = T.bags(); ok("an occupied slot without a count is not empty", complete == false)
+    C.GetContainerItemInfo = info
+end
+
+-- A malformed bank entry must not abort the logout item-cache sweep.
+do
+    local c = client("Keeper", false)
+    c.db.bank = { ["Keeper-Realm"] = { items = { { [2] = 3 }, { 2840, 2 } }, t = GetServerTime() } }
+    local success, err = pcall(fire, c, "PLAYER_LOGOUT")
+    ok("logout skips a bank entry with no id and caches the next item", success and c.db.items[2840] and c.db.items[2840][1] == "Copper Bar", err)
+end
+
+-- The core reader is also used directly by the tab, outside the recipe reader's pcall.
+do
+    local c = client("Pricer", false); local ns = c.ns
+    local L, H = ns.live(), ns.shared(); L.full, H.full = nil, "bad"
+    ok("missing live and malformed guild full times mean no full scan", ns.live().full == 0 and ns.shared().full == 0)
+    L.full, H.full = 0, 0; L.p[1], H.p[2], H.t[2] = 100, 200, "bad"
+    local ok1, p1 = pcall(ns.lookup, 1); local ok2, p2 = pcall(ns.lookup, 2)
+    ok("missing live and nonnumeric guild observation times are unknown", ok1 and not p1 and ok2 and not p2)
+    H.p[1], H.t[1] = 150, GetServerTime(); local ok3, p3 = pcall(ns.lookup, 1)
+    ok("bad live observation cannot mask a valid guild price", ok3 and p3 == 150)
+    c.shop = { { 2840, 152, 1 }, { 100, 200, 1 } }; local before = c.ui.rec or 0
+    fire(c, "MERCHANT_SHOW"); ok("two merchant prices refresh recipes once", c.ui.rec == before + 1 and c.db.buy[2840][1] == 152 and c.db.buy[100][1] == 200)
+    c.db.rec = { ["Pricer-Realm"] = { [1] = savedRecipe("Blacksmithing") } }; price(c, 300, 107, 1)
+    ok("profession panel rounds a half-copper loss away from zero", as(c).recipe(1, 5).profit == -0.5 and plain(as(c).profText(1, 5)):find("Profit -1c", 1, true))
 end
 
 -- ---- a client that lacks these APIs must not error

@@ -22,6 +22,30 @@ Source priority is unchanged: your own scan **at most 2 hours old** wins even ov
 
 All prices, including your own scans, are cached observations. Read the displayed source and age; older known prices keep their actual age, not a new freshness claim.
 
+### TradeSkillMaster prices (optional)
+
+With [TradeSkillMaster](https://tradeskillmaster.com) loaded, its AuctionDB price for your realm and faction (kept fresh by
+the TSM desktop app) comes **first** for every item, in the tooltip and in every ranking, profit and crafting figure. Only
+your own scan from the last **30 minutes** beats it, since you saw the auction house after TSM's last data. When TSM
+has no value for an item, the order above applies unchanged. It is read through TSM's public API
+(`TSM_API.GetCustomPriceValue`) only.
+
+- Default: TSM's **minimum buyout** (`DBMinBuyout`, the lowest auction at TSM's last data). When nothing was listed, its
+  **market value** (`DBMarket`) fills in. The tooltip says which one: `TSM min buyout` or `TSM market`.
+- `/ahp tsm market` asks the market value first instead; `/ahp tsm min` goes back. `/ahp tsm off` and `/ahp tsm on` turn it
+  off and on. The setting is saved.
+- TSM's API gives no listed count, so none is shown for a TSM price.
+
+### Market value without TSM
+
+Without TSM, the price feed (through the updater) brings AH Profit's own **14-day market value**, worked out on the server
+the way TSM's AuctionDB does it: per hourly snapshot, the cheapest 15-30% of what is listed, outliers dropped, averaged;
+then a weighted average over 14 days with recent days counting most. It is the **default** price without TSM and takes
+TSM's place in the order (only your own scan from the last 30 minutes beats it); the tooltip says `market value`.
+`/ahp tsm min` uses the lowest listing instead, `/ahp tsm market` goes back, `/ahp tsm off|on` toggles it. Deals, the
+undercut check on your auctions and the price-history graph always use the lowest listing (with TSM: its minimum buyout),
+since they compare against what you can buy or sell right now.
+
 With [Auctionator](https://www.curseforge.com/wow/addons/auctionator) installed, a price it saw today is used when
 neither you nor the guild has scanned the item, or the newest such scan is more than 24 hours old (before the bundled
 feed). Auctionator is not asked for an item missing from a complete scan of yours or the guild's made since
